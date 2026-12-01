@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# tests/review-queue.test.sh — bin/review-queue: status heartbeat file (start, reviewing, done upsert incl. HOLD, end, .tmp, 7-day prune, malformed); queue states (new, delta, ready, held, skip, later,
-# malformed → new), slug fallback, stack ordering, the max cap; verdict rules 1–5, the --rereview rules 1–6 (HOLD, accepted), first-match order. No network:
+# tests/review-queue.test.sh — bin/review-queue: status heartbeat file (start, reviewing, done upsert incl. HOLD, done after triage, dismiss, end, .tmp, 7-day prune,
+# malformed, paused fields, session); pause / resume / paused (v4.16.0); queue states (new, delta, ready, held, skip, later, busy, stale lock, malformed → new), review dir per PR + legacy migration, slug fallback, stack ordering, the max cap; verdict rules 1–5, the --rereview rules 1–6 (HOLD, accepted), first-match order. No network:
 # the PR list comes from REVIEW_QUEUE_JSON, findings files from a temp REVIEW_QUEUE_SCRATCH. Needs jq.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -19,12 +19,14 @@ D=dddddddddddddddddddddddddddddddddddddddd
 E=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
 O=0000000000000000000000000000000000000000
 
-# findings <slug> <pr> <head> <status> — a findings.md with a summary block; status "-" omits the line
-findings() {
-  mkdir -p "$T/scratch/$1/review"
-  { echo "<!-- summary -->"; echo "head: $3 pr: #$2"; [ "$4" = - ] || echo "status: $4"
-    echo "findings: 0"; echo "actionable: none"; echo "<!-- /summary -->"; } >"$T/scratch/$1/review/findings.md"
-}
+# fbody <pr> <head> <status> — a findings.md body with a summary block; status "-" omits the line
+fbody() { echo "<!-- summary -->"; echo "head: $2 pr: #$1"; [ "$3" = - ] || echo "status: $3"
+  echo "findings: 0"; echo "actionable: none"; echo "<!-- /summary -->"; }
+# findings <slug> <pr> <head> <status> — review/pr-<N>/findings.md (v4.15.2 layout)
+findings() { mkdir -p "$T/scratch/$1/review/pr-$2"; fbody "$2" "$3" "$4" >"$T/scratch/$1/review/pr-$2/findings.md"; }
+# legacy <slug> <pr> <head> <status> [<name>] — the pre-v4.15.2 review/findings.md (or review/<name>)
+legacy() { mkdir -p "$T/scratch/$1/review"; fbody "$2" "$3" "$4" >"$T/scratch/$1/review/${5:-findings.md}"; }
+iso_ago() { date -u -v-"$1"M +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "$1 minutes ago" +%Y-%m-%dT%H:%M:%SZ; }
 pr() { printf '{"number":%s,"headRefName":"%s","headRefOid":"%s","baseRefName":"%s","title":"%s"}' "$1" "$2" "$3" "$4" "$5"; }
 queue() { REVIEW_QUEUE_SCRATCH="$T/scratch" REVIEW_QUEUE_JSON="$1" "$RQ" acme/widget-app ${2:+"$2"} 2>&1; }
 
@@ -40,7 +42,7 @@ echo "$out" | grep -qx "delta 0000000..bbbbbbb #12 slug=abc-12 head=$B base=main
 echo "$out" | grep -qx "skip #13 slug=abc-13 head=$C base=main Thirteen" && ok "same head + submitted → skip" || ko "skip" "$out"
 echo "$out" | grep -qx "new #14 slug=abc-14 head=$D base=main Fourteen" && ok "malformed findings (no status) → new" || ko "malformed" "$out"
 echo "$out" | grep -qx "new #15 slug=widget-app-pr-15 head=$E base=main Fifteen" && ok "no key in branch → <repo>-pr-<N>" || ko "slug fallback" "$out"
-echo "$out" | tail -1 | grep -qx "queue: new 2 delta 1 ready 1 skip 1 later 0 held 0" && ok "summary counts" || ko "summary" "$out"
+echo "$out" | tail -1 | grep -qx "queue: new 2 delta 1 ready 1 skip 1 later 0 held 0 busy 0" && ok "summary counts" || ko "summary" "$out"
 
 # held: same head → held (listed, not counted towards max); head moved → delta as usual
 findings abc-17 17 "$A" held
@@ -49,13 +51,48 @@ J="[$(pr 17 abc-17 "$A" main "Seventeen"),$(pr 18 abc-18 "$B" main "Eighteen"),$
 out=$(queue "$J" max:1)
 echo "$out" | grep -qx "held #17 slug=abc-17 head=$A base=main Seventeen" && ok "same head + held → held" || ko "held" "$out"
 echo "$out" | grep -qx "delta 0000000..bbbbbbb #18 slug=abc-18 head=$B base=main Eighteen" && ok "held + moved head → delta" || ko "held moved" "$out"
-echo "$out" | grep -q "^later #19 " && echo "$out" | tail -1 | grep -qx "queue: new 0 delta 1 ready 0 skip 0 later 1 held 1" \
+echo "$out" | grep -q "^later #19 " && echo "$out" | tail -1 | grep -qx "queue: new 0 delta 1 ready 0 skip 0 later 1 held 1 busy 0" \
   && ok "held not counted towards max:N" || ko "held max" "$out"
 
-# head line for another PR number → malformed → new
-findings abc-16 99 "$A" ready
-out=$(queue "[$(pr 16 abc-16 "$A" main "Sixteen")]")
-echo "$out" | grep -qx "new #16 slug=abc-16 head=$A base=main Sixteen" && ok "head line for another PR → new" || ko "other PR" "$out"
+# review dir per PR: two PRs of one ticket (a stack on one slug) keep separate states
+findings ta-18 2971 "$A" ready
+J="[$(pr 2971 ta-18-api "$A" main "Api"),$(pr 2973 ta-18-ui "$B" ta-18-api "Ui")]"
+out=$(queue "$J")
+echo "$out" | grep -qx "ready #2971 slug=ta-18 head=$A base=main Api" && echo "$out" | grep -qx "new #2973 slug=ta-18 head=$B base=ta-18-api Ui" \
+  && ok "two PRs sharing a slug: separate states (review/pr-<N>/)" || ko "shared slug" "$out"
+findings ta-18 2973 "$B" submitted
+out=$(queue "$J")
+echo "$out" | grep -q "^ready #2971 " && echo "$out" | grep -q "^skip #2973 " && ok "two PRs sharing a slug: each its own findings.md" || ko "shared slug 2" "$out"
+
+# legacy migration: review/findings.md of #61 → review/pr-61/ with its findings-*.md; #62's legacy file stays
+legacy abc-61 61 "$A" ready
+legacy abc-61 61 "$O" submitted findings-0000000.md
+legacy abc-61 62 "$O" submitted findings-1111111.md
+J="[$(pr 61 abc-61-x "$A" main "Sixty-one"),$(pr 62 abc-61-y "$B" abc-61-x "Sixty-two")]"
+out=$(queue "$J" max:5)
+R="$T/scratch/abc-61/review"
+echo "$out" | grep -qx "ready #61 slug=abc-61 head=$A base=main Sixty-one" && echo "$out" | grep -q "^new #62 " \
+  && [ -f "$R/pr-61/findings.md" ] && [ -f "$R/pr-61/findings-0000000.md" ] && [ ! -e "$R/findings.md" ] \
+  && [ -f "$R/findings-1111111.md" ] && [ ! -e "$R/pr-62" ] && [ "$(echo "$out" | grep -c 'moved legacy')" = 1 ] \
+  && ok "migration moves only the matching PR's files, one line" || ko "migration" "$out $(find "$R")"
+out=$(queue "$J" max:5)
+echo "$out" | grep -q "moved legacy" && ko "second run" "$out" || { echo "$out" | grep -q "^ready #61 " && ok "second run moves nothing, state kept"; } || ko "second run state" "$out"
+legacy abc-63 99 "$A" ready
+out=$(queue "[$(pr 63 abc-63 "$A" main "Sixty-three")]")
+echo "$out" | grep -qx "new #63 slug=abc-63 head=$A base=main Sixty-three" && [ -f "$T/scratch/abc-63/review/findings.md" ] \
+  && ok "legacy file of another PR stays where it is; this PR → new" || ko "other PR legacy" "$out"
+
+# triage lock: younger than 3 h → busy (listed, not counted towards max); older or unreadable → ignored, ' · stale lock'
+findings abc-71 71 "$A" held
+iso_ago 5 >"$T/scratch/abc-71/review/pr-71/.triage.lock"
+mkdir -p "$T/scratch/abc-72/review/pr-72"; iso_ago 240 >"$T/scratch/abc-72/review/pr-72/.triage.lock"
+mkdir -p "$T/scratch/abc-74/review/pr-74"; echo garbage >"$T/scratch/abc-74/review/pr-74/.triage.lock"
+J="[$(pr 71 abc-71 "$A" main "Locked"),$(pr 72 abc-72 "$B" main "Stale"),$(pr 73 abc-73 "$C" main "Free"),$(pr 74 abc-74 "$D" main "Bad")]"
+out=$(queue "$J" max:2)
+echo "$out" | grep -qx "busy #71 slug=abc-71 head=$A base=main Locked" && ok "fresh lock → busy" || ko "busy" "$out"
+echo "$out" | grep -qx "new #72 slug=abc-72 head=$B base=main Stale · stale lock" && ok "4-hour-old lock → processed, ' · stale lock'" || ko "stale lock" "$out"
+echo "$out" | grep -qx "later #74 slug=abc-74 head=$D base=main Bad · stale lock" && ok "unreadable lock → stale" || ko "bad lock" "$out"
+echo "$out" | tail -1 | grep -qx "queue: new 2 delta 0 ready 0 skip 0 later 1 held 0 busy 1" && ok "busy not counted towards max:N" || ko "busy count" "$out"
 
 # stack ordering: 10 on 20 on 30 (base = the other's head), 25 independent → each after its base, then by number
 J="[$(pr 20 abc-20 "$A" abc-30 "Top"),$(pr 30 abc-30 "$B" main "Bottom"),$(pr 25 abc-25 "$C" main "Other"),$(pr 10 abc-10 "$D" abc-20 "Very top")]"
@@ -67,7 +104,7 @@ findings abc-41 41 "$A" ready
 J="[$(pr 40 abc-40 "$A" main "a"),$(pr 41 abc-41 "$A" main "b"),$(pr 42 abc-42 "$A" main "c"),$(pr 43 abc-43 "$A" main "d")]"
 out=$(queue "$J")
 st=$(echo "$out" | awk '{print $1 $2}' | tr '\n' ' ')
-[ "$st" = "new#40 ready#41 new#42 later#43 queue:new " ] && echo "$out" | tail -1 | grep -qx "queue: new 2 delta 0 ready 1 skip 0 later 1 held 0" \
+[ "$st" = "new#40 ready#41 new#42 later#43 queue:new " ] && echo "$out" | tail -1 | grep -qx "queue: new 2 delta 0 ready 1 skip 0 later 1 held 0 busy 0" \
   && ok "default max 2: third new → later" || ko "max cap" "$out"
 out=$(queue "$J" max:1)
 echo "$out" | grep -q "^later #42 " && ok "max:1 → second new is later" || ko "max:1" "$out"
@@ -214,14 +251,14 @@ V "$SUG" --lines 100 --draft n >/dev/null; [ $? = 2 ] && ok "missing flags → u
 
 # ---- status (heartbeat file) -------------------------------------------------------------------------------
 RUN="$T/run"
-ST() { REVIEW_LOOP_RUN="$RUN" "$RQ" status acme/widget-app "$@"; }
+ST() { env -u HC_TERMINAL_ID -u REVIEW_LOOP_SESSION REVIEW_LOOP_RUN="$RUN" "$RQ" status acme/widget-app "$@"; }
 SF="$RUN/acme__widget-app.json"
 J() { jq -c "$1" "$SF"; }
 ISO='^"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"$'
 
-printf 'new #5 slug=abc-5 head=x base=main T\nqueue: new 1 delta 2 ready 3 skip 4 later 5 held 6\n' >"$T/q.out"
+printf 'new #5 slug=abc-5 head=x base=main T\nqueue: new 1 delta 2 ready 3 skip 4 later 5 held 6 busy 7\n' >"$T/q.out"
 ST start "$T/q.out" && [ -f "$SF" ] && [ "$(J .repo)" = '"acme/widget-app"' ] \
-  && [ "$(J .queue)" = '{"new":1,"delta":2,"ready":3,"skip":4,"later":5,"held":6}' ] \
+  && [ "$(J .queue)" = '{"new":1,"delta":2,"ready":3,"skip":4,"later":5,"held":6,"busy":7}' ] \
   && [ "$(J '[.sweep_ended, .running]')" = '[null,null]' ] && J .sweep_started | grep -Eq "$ISO" \
   && ok "status start: repo, queue counts, sweep_started, ended/running null" || ko "status start" "$(cat "$SF" 2>&1)"
 ST pr 12 reviewing 2/3 && [ "$(J '.running | [.pr, .i, .n]')" = '[12,2,3]' ] && J .running.since | grep -Eq "$ISO" \
@@ -235,7 +272,17 @@ ST pr 12 done APPROVE "previous points fixed" - fixed 2/3 \
 ST pr 14 done HOLD "disputed point, needs the reviewer" - needs-you \
   && [ "$(J '.results["14"] | [.event, .reason, .url, .needs_you]')" = '["HOLD","disputed point, needs the reviewer",null,true]' ] \
   && ok "status pr done HOLD … - needs-you accepted" || ko "status HOLD" "$(cat "$SF")"
-jq 'del(.results["14"])' "$SF" >"$T/h.json" && mv "$T/h.json" "$SF"
+ST pr 14 done COMMENT "submitted after triage" https://example.test/r/14 \
+  && [ "$(J '.results["14"] | [.event, .reason, .url, .needs_you]')" = '["COMMENT","submitted after triage","https://example.test/r/14",false]' ] \
+  && ok "status done after triage replaces a HOLD, needs_you false" || ko "status after triage" "$(cat "$SF")"
+ST pr 15 done HOLD "disputed point, needs the reviewer" - needs-you
+at15=$(J '.results["15"].at')
+ST dismiss 15 && [ "$(J '.results["15"] | [.event, .reason, .url, .needs_you]')" = '["HOLD","disputed point, needs the reviewer · dismissed",null,false]' ] \
+  && [ "$(J '.results["15"].at')" = "$at15" ] && ok "status dismiss: result kept, needs_you false, reason · dismissed" || ko "dismiss" "$(cat "$SF")"
+ST dismiss 15 && [ "$(J '.results["15"].reason')" = '"disputed point, needs the reviewer · dismissed"' ] && ok "status dismiss twice: suffix once" || ko "dismiss twice" "$(J .results)"
+ST dismiss 404 2>/dev/null; [ $? = 2 ] && ok "status dismiss without a result → exit 2" || ko "dismiss missing" "exit not 2"
+ST dismiss x 2>/dev/null; [ $? = 2 ] && ok "status dismiss x → usage" || ko "dismiss usage" "exit not 2"
+jq 'del(.results["14"]) | del(.results["15"])' "$SF" >"$T/h.json" && mv "$T/h.json" "$SF"
 ST end && J .sweep_ended | grep -Eq "$ISO" && ok "status end: sweep_ended set" || ko "status end" "$(cat "$SF")"
 ls -a "$RUN" | grep -q tmp && ko "status atomic" "a .tmp file is left" || ok "status: written via .tmp + mv, nothing left behind"
 ST start "$T/q.out" && [ "$(J '.results | keys')" = '["12"]' ] && [ "$(J .sweep_ended)" = null ] \
@@ -252,10 +299,45 @@ printf '{not json' >"$SF"
 err=$(ST pr 9 done DEFER "CI checks pending" - 2>&1 >/dev/null); rc=$?
 [ $rc = 0 ] && echo "$err" | grep -q "malformed" && [ "$(J '.results | keys')" = '["9"]' ] && [ "$(J .repo)" = '"acme/widget-app"' ] \
   && ok "status: malformed file → fresh start, said on stderr" || ko "status malformed" "rc=$rc err=$err"
-ST start "$T/missing.out" 2>/dev/null && [ "$(J .queue)" = '{"new":0,"delta":0,"ready":0,"skip":0,"later":0,"held":0}' ] \
+ST start "$T/missing.out" 2>/dev/null && [ "$(J .queue)" = '{"new":0,"delta":0,"ready":0,"skip":0,"later":0,"held":0,"busy":0}' ] \
   && ok "status start without a queue line: counts 0, still a heartbeat" || ko "status no queue" "$(cat "$SF")"
 ST pr x reviewing 1/2 2>/dev/null; [ $? = 2 ] && ok "status pr x → usage, exit 2" || ko "status usage" "exit not 2"
 ST pr 3 done APPROVE "r" - bogus 2>/dev/null; [ $? = 2 ] && ok "status done with an unknown flag → usage, exit 2" || ko "status flag usage" "exit not 2"
+
+
+# ---- pause / resume / paused (v4.16.0) ----------------------------------------------------------------------
+RQP() { env -u HC_TERMINAL_ID -u REVIEW_LOOP_SESSION REVIEW_LOOP_RUN="$RUN" "$RQ" "$@"; }
+PF="$RUN/acme__widget-app.pause"
+ST start "$T/q.out" && [ "$(J '[.paused, .paused_since]')" = '[false,null]' ] && [ "$(J 'has("session")')" = false ] \
+  && ok "status start: paused false, paused_since null, no session field without an id" || ko "status paused fields" "$(cat "$SF")"
+RQP paused acme/widget-app >/dev/null; [ $? = 1 ] && ok "paused: not paused → exit 1" || ko "paused exit" "not 1"
+out=$(RQP pause acme/widget-app) && [ -f "$PF" ] && head -1 "$PF" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$' \
+  && echo "$out" | grep -q '^paused since ' && ok "pause: creates <owner>__<repo>.pause with one ISO time" || ko "pause file" "$out"
+ls -a "$RUN" | grep -q 'pause.tmp' && ko "pause atomic" "a .tmp file is left" || ok "pause: no .tmp left"
+[ "$(J .paused)" = true ] && [ "$(J .paused_since)" = "\"$(head -1 "$PF")\"" ] \
+  && ok "pause: re-stamps the heartbeat (paused true, paused_since = the file's time)" || ko "pause restamp" "$(cat "$SF")"
+t0=$(head -1 "$PF"); printf '2026-01-01T00:00:00Z\n' >"$PF"; RQP pause acme/widget-app >/dev/null
+[ "$(head -1 "$PF")" = 2026-01-01T00:00:00Z ] && ok "pause again: keeps the first time" || ko "pause twice" "$(cat "$PF")"
+ST end && [ "$(J .paused_since)" = '"2026-01-01T00:00:00Z"' ] && ok "status end: paused fields from the file" || ko "end paused" "$(cat "$SF")"
+RQP paused acme/widget-app | grep -qx 'paused since 2026-01-01T00:00:00Z' && ok "paused: prints the time, exit 0" || ko "paused print" "-"
+RQP resume acme/widget-app >/dev/null && [ ! -f "$PF" ] && [ "$(J '[.paused, .paused_since]')" = '[false,null]' ] \
+  && ok "resume: removes the file, heartbeat paused false" || ko "resume" "$(cat "$SF")"
+RQP resume acme/widget-app >/dev/null && ok "resume when not paused: exit 0" || ko "resume idempotent" "exit not 0"
+for bad in -acme/widget-app acme/-widget-app .acme/x acme 'acme/a b' acme/x/y; do
+  RQP pause "$bad" >/dev/null 2>&1; rc=$?
+  [ $rc = 2 ] && [ ! -e "$RUN/${bad%%/*}__${bad#*/}.pause" ] || ko "pause refuses '$bad'" "rc=$rc"
+done; ok "pause / resume / status refuse a repo starting with - or ., without owner/name, or with a space"
+env -u HC_TERMINAL_ID REVIEW_LOOP_RUN="$RUN" "$RQ" status -x/y end >/dev/null 2>&1; [ $? = 2 ] && ok "status -x/y → usage" || ko "status -x" "not 2"
+# session: REVIEW_LOOP_SESSION wins, else HC_TERMINAL_ID; kept by other writes; dropped by a start without one
+env -u REVIEW_LOOP_SESSION HC_TERMINAL_ID=t8k REVIEW_LOOP_RUN="$RUN" "$RQ" status acme/widget-app start "$T/q.out" \
+  && [ "$(J .session)" = '"t8k"' ] && ok "status start: session from HC_TERMINAL_ID" || ko "session hc" "$(cat "$SF")"
+ST pr 3 reviewing 1/1 && [ "$(J .session)" = '"t8k"' ] && ok "status pr: session kept" || ko "session kept" "$(cat "$SF")"
+REVIEW_LOOP_SESSION=t9a HC_TERMINAL_ID=t8k REVIEW_LOOP_RUN="$RUN" "$RQ" status acme/widget-app start - 2>"$T/e" \
+  && [ "$(J .session)" = '"t9a"' ] && [ ! -s "$T/e" ] && [ "$(J .queue.new)" = 0 ] \
+  && ok "status start -: empty queue, no stderr; REVIEW_LOOP_SESSION wins" || ko "start -" "$(cat "$SF") $(cat "$T/e")"
+REVIEW_LOOP_SESSION='t1;rm' REVIEW_LOOP_RUN="$RUN" "$RQ" status acme/widget-app start - 2>/dev/null && [ "$(J 'has("session")')" = false ] \
+  && ok "status start: an unsafe session id is not written" || ko "session unsafe" "$(cat "$SF")"
+ST start - && [ "$(J 'has("session")')" = false ] && ok "status start without an id: session dropped" || ko "session drop" "$(cat "$SF")"
 
 rm -rf "$T"
 [ "$FAILS" = 0 ]

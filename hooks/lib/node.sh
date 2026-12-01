@@ -22,10 +22,12 @@ wt_node_use() {  # wt_node_use <dir> — `nvm use` the version <dir> asks for; f
   echo "node: $r (wants $v)"
 }
 
-wt_deps_check() {  # wt_deps_check <dir> — each app's dev binary resolves from <app>/node_modules/.bin or the root's
-  local d=$1 rc=0 app bin
-  for app in "$WT_FE_DIR" "$WT_BE_DIR"; do
-    if [ "$app" = "$WT_FE_DIR" ]; then bin=$WT_FE_DEV_BIN; else bin=$WT_BE_DEV_BIN; fi
+wt_deps_check() {  # wt_deps_check <dir> [fe|be] — each app's dev binary resolves from <app>/node_modules/.bin or the root's
+  local d=$1 rc=0 app bin s                                    # a side given (split layout): that side's app only
+  for s in fe be; do
+    [ -n "${2:-}" ] && [ "$2" != "$s" ] && continue
+    if [ "$s" = fe ]; then app=$WT_FE_DIR; else app=$WT_BE_DIR; fi
+    if [ "$s" = be ] && { [ -n "${2:-}" ] || [ "$app" != "$WT_FE_DIR" ]; }; then bin=$WT_BE_DEV_BIN; else bin=$WT_FE_DEV_BIN; fi
     if [ -n "$bin" ]; then
       [ -x "$d/$app/node_modules/.bin/$bin" ] || [ -x "$d/node_modules/.bin/$bin" ] \
         || { echo "deps: no $bin in $app/node_modules/.bin or node_modules/.bin"; rc=1; }

@@ -16,7 +16,8 @@
 #
 # Slots: plan.grill plan.tickets build.implement build.tdd review pr.body pr.create notify.summary conventions env
 # Per slot `use`: mine | none | project:<path>[,<path>…] | mine+project:<path>[,…]; `overrides` = text my skill
-# states to the project skill; `fingerprints` = sha256 of every project file used, taken at the profile's `ref`
+# states to the project skill; `style` = one word the skill reads (pr.body: `plain` = none of my default parts in
+# the body); `fingerprints` = sha256 of every project file used, taken at the profile's `ref`
 # (a git ref of the main checkout, e.g. the default branch — what is checked out there doesn't matter).
 #
 # Output per slot: slot= use=(mine|project|mine+project|none) file=<entry file, one line each> overrides=
@@ -172,6 +173,7 @@ for s in "$@"; do
   done
   [ "$s" = env ] && block+="source=$prof (slots.env.values)"$'\n'
   [ -n "$ov" ] && block+="overrides=$ov"$'\n'
+  st=$(jq -r --arg s "$s" '.slots[$s].style // empty' "$prof"); [ -n "$st" ] && block+="style=$st"$'\n'
   out+="$block"$'\n'
 done
 printf 'profile=%s ref=%s name=%s\n\n%s' "$id" "$ref" "$name" "$out"

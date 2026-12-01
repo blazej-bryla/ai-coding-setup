@@ -2,6 +2,111 @@
 
 Newest first.
 
+## v4.17.6 — 2026-12-01
+
+### Fixed
+- AI traces stay out of PRs in every project. `/pr` runs the new `bin/pr-guard body` on every body and comment before `gh pr create` / `edit` / `comment`. It strips claude.ai links (session, chat, share, artifact), "Generated with Claude Code", Co-Authored-By lines that name an AI and Claude-Session lines, prints one `stripped:` line per removal, and leaves a clean body byte-for-byte. The user's own git email in a body stops the publish (exit 4).
+- Personal data stays out of PR images. Every abcheck shot comes from the signed-in browser state, so `/pr` opens each image once and writes `<png>.rec` (`session:`, `checked: clean | personal-data <what>`). `pr-guard shots` lets through only images checked clean. A blocked image is named in the run report, never in the PR.
+
+### Changed
+- A profile's PR body style. `pr.body` takes `"style": "plain"`, which `wfprofile` prints as `style=`: the profile's overrides then decide the whole body, and `/pr` adds none of its default parts (ownership markers, `Verify by:` lines, checkboxes, before/after tables, test commands, known-issues notes). `pr-guard` also strips checkboxes. `/pr update` finds a plain body's sections by their headings and replaces only sections whose facts changed. `/pr` reports the body length. Other profiles keep today's body.
+
+## v4.17.5 — 2026-11-25
+
+### Fixed
+- `wtrm` stops the task's dev servers that a human started with `wts`, in both layouts, before removing the worktree. Before this, it stopped only servers started through `wtsrv`, so a FE started with `wts` kept running and wrote its cache into the removed worktree. `wts` now records the dev command's process group in `.shots/.<side>.wts-pgid`, using the `"<pgid> <mode>"` format of `wtsrv`'s pidfile. It records the group only when the command has its own group (an interactive terminal) and removes the record on exit. `wtrm` stops only recorded groups, never processes by name, and prints one line per server stopped (from `wts` or `wtsrv`). A stale record is removed without output.
+
+## v4.17.4 — 2026-11-25
+
+### Fixed
+- `wts`, `wtdb`, `wtrm`, `cdwt` and `ablogin <slug>` find the task by its slug in the worktree root of every profile and load that profile, whatever the current directory or `WF_DEFAULT_PROFILE`. A slug found in two roots prints one line naming them and stops; no match behaves as before.
+- `wtdb` in the split layout uses the BE worktree and the BE profile. Database commands now use the loaded profile instead of the current directory's, which caused a false "WT_DB_CONTAINER not configured" warning after `wtrm`.
+- A profile without a database container gets no database warning from `wtrm` or `wtdb`; the warning stays when a database is expected (a DB URL variable, or the name variable in the source env).
+- Split: `cdwt <slug>` without a side goes to this profile's side worktree, as `wt` does, not to the task dir (which is not a git checkout). Herdr's "address review" opens the PR repo's side worktree. The "deps missing" hint names `<side>/.shots/setup.log`.
+
+### Added
+- Task helpers print `helpers changed since this shell started — run exec zsh` once when `shell/worktrees.zsh` or a file it sources changed after the shell loaded it. They never block.
+
+## v4.17.3 — 2026-11-25
+
+### Fixed
+- A BE worktree created while the main `.env` lacked the DB URL variable got no database of its own: `wt` now prints one line naming the main file to fix, and `wts <slug> be` / `wtdb` copy the variable in later with the worktree's db name.
+- `wts <slug> fe --local` with no BE running now stops with `BE not running — run: wts <slug> be`.
+- `ablogin <slug>` opens that task's running FE (its `.shots/.fe-url`), so a FE on the worktree's own port can be logged into; without a slug it opens the shared port as before.
+- `quiet` runs Python test and lint tools from a venv path (`~/…/.venv/bin/pytest`), with `NAME=value` env words, so a BE test command works through it.
+- Paths in DB messages no longer contain `/./`; a dry `wts … fe` no longer runs the FE setup command.
+
+### Added
+- `WT_FE_DEPS_LOCK` / `WT_BE_DEPS_LOCK`: when a side uses the main checkout's installed dependencies, a worktree whose lock file differs gets one warning line (at creation and at `wts <slug> be`); it never blocks.
+
+## v4.17.2 — 2026-11-25
+
+### Added
+- Herdr agent-board and Close task understand the split layout: a task's state, PR and uncommitted files cover both side worktrees, my PRs are read from both repos, and "wrong folder" accepts either repo.
+
+## v4.17.1 — 2026-11-25
+
+### Added
+- `WT_DB_ENGINE=mysql` for per-worktree databases: create, clone (`mysqldump | mysql` inside the container, with the image's root password) and drop, plus a grant to the app's user. Postgres stays the default and runs the same commands as before.
+- `WT_DB_URL_VAR`: the database can be named inside a URL variable; the worktree hook rewrites only the db name in it.
+- `WT_DB_DRY=1` prints the `docker exec` commands instead of running them; `db.sh name <worktree>` prints a worktree's db name.
+- Non-Node BE sides: migrations run without `nvm`/`node_modules`, and the setup command runs once per worktree.
+
+### Changed
+- The worktree hook's env writes are safe for URLs (`&`, `|`) and never write through a symlinked file.
+
+## v4.17.0 — 2026-11-25
+
+### Added
+- Split layout (`WT_LAYOUT=split`) next to the monorepo one: FE and BE in separate repos, one task = the same branch in both, worktrees `$WT_ROOT/<slug>/fe` and `/be`. Each repo keeps its own profile naming the pair (`FE_REPO`, `BE_REPO`). Design: `plans/two-repo.md`.
+- Side resolver `wtconf --side <slug> fe|be`: repo, worktree, app dir, port, URL, test/dev/setup commands and whether the side is Node, read from that side's profile. Skills and the implementer agent use it instead of monorepo-only paths.
+- The worktree hook creates both sides of a split task, symlinks ignored local files from the main checkout (`WT_FE_LINK_FILES` / `WT_BE_LINK_FILES`), and runs Node steps only for Node sides.
+- `FE_API_PATH`: path appended to the local API origin in `wts … fe --local`.
+- `WT_WATCH_OK_RE` for bash-guard: a command matching it (leading `VAR=val` kept, e.g. `CI=true`) is not watch mode. In split layout the guard also applies the other side's server and watch patterns.
+- `/pr` opens one PR per touched repo in split layout, with a `Paired PR:` line in both bodies and a migrations flag on BE PRs.
+- `tests/layout.test.sh`: mono and split fixtures, compared with the v4.16.0 hook.
+
+### Changed
+- Tickets for the other repo's side run one at a time in that side's task worktree (`Workdir:`), because the WorktreeCreate hook can't pick a repo.
+- `wt` resolves the profile from the current directory first, so `wt` in a profiled repo uses that repo's settings.
+- Login wording is generic (`WT_LOGIN_SCREEN_HINT`), no provider names.
+
+### Fixed
+- `wts … fe --local` dropped the API path (`/api/v1/`) from the FE's API URL.
+- With one app dir for both sides, the BE port could be read from, or written into, the FE's env file.
+
+## v4.16.0 — 2026-11-25
+
+### Added
+- Review loop strip on the agent-board, above the columns: per repo the loop's state, queue (`delta · new · held · busy`), `needs you`, and the loop's own card (matched exactly by its Herdr terminal id), or `no live session`.
+- Pause / Resume for the review loop (`review-queue pause|resume <owner/repo>`), on the agent-board strip and on pr-radar's Review loop header; a paused sweep does nothing (`● paused · since …`).
+
+## v4.15.5 — 2026-11-25
+
+### Fixed
+- Resolve and Dismiss on review-loop rows run their action instead of opening the link.
+
+## v4.15.4 — 2026-11-25
+
+### Changed
+- pr-radar shows the dim `<n> dismissed hidden` line below each repo's review-loop list in the mod (v4.15.3 had it only in the text render).
+
+## v4.15.3 — 2026-11-25
+
+### Changed
+- pr-radar hides dismissed review-loop results (reason ending ` · dismissed`) from `needs you` and the last results; the heartbeat JSON keeps them. Below the list a dim `<n> dismissed hidden` line when n > 0.
+
+## v4.15.2 — 2026-11-25
+
+### Fixed
+- PRs of one ticket in a stack no longer collide: a PR review (normal and loop) lives in `scratch/<slug>/review/pr-<N>/`; a legacy `review/findings.md` (and its `findings-*.md`) moves there for its own PR, in `review-queue` and in `/deep-review` step 1. Runs without a PR and the embedded `/work`–`/bugfix` pass keep `review/`.
+- The review status follows a manual triage: a review published from triage (also for a `held` PR) records `done <event> "submitted after triage" <URL>` in the heartbeat, so pr-radar drops it from `needs you`.
+
+### Added
+- `review-queue status <owner/repo> dismiss <N>`: keeps the result, clears needs-you, reason ` · dismissed`; findings.md untouched.
+- Triage lock: `/deep-review` writes `review/pr-<N>/.triage.lock` during triage; the loop lists that PR as `busy` (not processed, not counted towards max:N) while the lock is under 3 hours, then ignores it as `stale lock`.
+- pr-radar: Resolve (`/deep-review <PR URL>` in a new tab, as Review opens one; off while the PR is busy) and Dismiss on `needs you` rows of the review loop.
+
 ## v4.15.1 — 2026-11-25
 
 ### Fixed

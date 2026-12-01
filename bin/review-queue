@@ -1,14 +1,21 @@
 #!/usr/bin/env bash
 # review-queue — the PRs where my review is requested, with each one's review state; and the verdict rules
-# for an automatic review; and the loop's heartbeat file. No GitHub writes; the only file write is `status`.
+# for an automatic review; and the loop's heartbeat file. No GitHub writes; the only file writes are `status` and
+# `pause` / `resume`.
 #
 #   review-queue <owner/repo> [max:N]          default N=2
-#     <state> #<N> slug=<slug> head=<sha> base=<baseRef> <title>     one line per PR, stack bottom first
-#     queue: new <n> delta <n> ready <n> skip <n> later <n> held <n>
+#     <state> #<N> slug=<slug> head=<sha> base=<baseRef> <title>[ · stale lock]   one line per PR, stack bottom first
+#     queue: new <n> delta <n> ready <n> skip <n> later <n> held <n> busy <n>
 #   state: new (no findings.md, or malformed) | delta <old>..<new> (head moved) | ready (same head, not
 #   submitted) | held (same head, a re-review held for the reviewer; listed, not processed, not counted towards N)
-#   | skip (same head, submitted) | later (a new/delta beyond N). Findings file:
-#   <scratch>/<slug>/review/findings.md, its summary lines `head: <sha> pr: #<N>` and `status: ready|held|submitted`.
+#   | skip (same head, submitted) | later (a new/delta beyond N) | busy (a triage lock younger than 3 hours: being
+#   triaged by hand; listed, not processed, not counted towards N). Review dir per PR (v4.15.2):
+#   <scratch>/<slug>/review/pr-<N>/ — findings.md with summary lines `head: <sha> pr: #<N>` and
+#   `status: ready|held|submitted`; `.triage.lock` = one ISO UTC time (deep-review step 4–6). An older or unreadable
+#   lock is ignored and the line ends ` · stale lock`.
+#   Migration: no pr-<N>/findings.md but a legacy <scratch>/<slug>/review/findings.md whose summary says `pr: #<N>`
+#   → it moves into pr-<N>/ with the findings-*.md whose summary says `pr: #<N>` (one stderr line); another PR's
+#   legacy file stays.
 #   Slug: first `[a-z]+-[0-9]+(-[0-9]+)?` in the head branch, lowercased; none → <repo name>-pr-<N>.
 #   Order: a PR whose base is another listed PR's head branch comes after it; otherwise by number.
 #   Env (tests): REVIEW_QUEUE_JSON = the `gh pr list` JSON (no network); REVIEW_QUEUE_SCRATCH = scratch root.
@@ -33,15 +40,28 @@
 #   only when REREVIEW_RULE4=keep) → COMMENT; 6 → APPROVE. Posts as the rules above. Carried findings are
 #   never posted, in either mode.
 #
-#   review-queue status <owner/repo> start <queue-output-file>
+#   review-queue status <owner/repo> start <queue-output-file | ->      (-: an empty queue, all counts 0)
 #   review-queue status <owner/repo> pr <N> reviewing <i>/<n>
 #   review-queue status <owner/repo> pr <N> done <event> "<reason>" <review URL|-> [fixed <a>/<b>] [needs-you]
 #   review-queue status <owner/repo> end
+#   review-queue status <owner/repo> dismiss <N>
+#     dismiss: keeps #<N>'s result, needs_you false, reason + ` · dismissed` (findings.md untouched); no result → exit 2.
 #     The loop's heartbeat for Herdr's pr-radar (the only file write here):
 #     ${REVIEW_LOOP_RUN:-~/.agents/run/review-loop}/<owner>__<repo>.json = {repo, sweep_started, sweep_ended,
-#     running: {pr, i, n, since} | null, queue: {new, delta, ready, skip, later, held}, results: {"<N>": {event,
+#     running: {pr, i, n, since} | null, queue: {new, delta, ready, skip, later, held, busy}, results: {"<N>": {event,
 #     reason, url, fixed, needs_you, at}}}. Written via .tmp + mv; results older than 7 days dropped on every
 #     write; a malformed file → start fresh (stderr says so). Times: UTC, %Y-%m-%dT%H:%M:%SZ.
+#     v4.16.0: every write sets `paused` (true|false) and `paused_since` (the pause file's time, else null) from the
+#     pause file below. `start` sets `session` to the loop's Herdr terminal id — $REVIEW_LOOP_SESSION, else
+#     $HC_TERMINAL_ID (each Herdr terminal has it; a Claude session's Bash calls inherit it), so agent-board can
+#     match the card exactly — and drops it when neither is set; the other writes keep it.
+#
+#   review-queue pause <owner/repo>    create ${REVIEW_LOOP_RUN:-~/.agents/run/review-loop}/<owner>__<repo>.pause
+#   review-queue resume <owner/repo>   remove it
+#   review-queue paused <owner/repo>   `paused since <time>` (exit 0), or `not paused` (exit 1)
+#     The pause file holds one ISO UTC time (written via .tmp + mv). A paused sweep (deep-review Loop mode) only
+#     writes `status start -` and `status end`. pause / resume re-stamp an existing heartbeat file's paused fields.
+#     The repo must be owner/name, each part [A-Za-z0-9_.-] not starting with `-` or `.`; else exit 2.
 set -euo pipefail
 
 REREVIEW_RULE4=drop   # keep | drop — on a re-review, do size, auth and the shared watchlist block APPROVE?
@@ -49,34 +69,66 @@ REREVIEW_RULE4=drop   # keep | drop — on a re-review, do size, auth and the sh
 usage() {
   echo "usage: review-queue <owner/repo> [max:N]" >&2
   echo "       review-queue verdict <findings.md> --lines N --draft y|n --checks green|pending|red|none --auth y|n --shared y|n [--rereview y|n]" >&2
-  echo "       review-queue status <owner/repo> start <queue-output-file> | pr <N> reviewing <i>/<n> | pr <N> done <event> \"<reason>\" <url|-> [fixed <a>/<b>] [needs-you] | end" >&2
+  echo "       review-queue status <owner/repo> start <queue-output-file|-> | pr <N> reviewing <i>/<n> | pr <N> done <event> \"<reason>\" <url|-> [fixed <a>/<b>] [needs-you] | end | dismiss <N>" >&2
+  echo "       review-queue pause|resume|paused <owner/repo>" >&2
   exit 2
 }
+
+# ---- pause / resume / paused -------------------------------------------------------------------------------
+REPO_RE='^[A-Za-z0-9_][A-Za-z0-9_.-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*$'
+loop_dir=${REVIEW_LOOP_RUN:-$HOME/.agents/run/review-loop}
+case "${1:-}" in
+  pause|resume|paused)
+    [ $# -eq 2 ] && [[ $2 =~ $REPO_RE ]] || usage
+    pf="$loop_dir/${2%%/*}__${2#*/}.pause"
+    case "$1" in
+      pause)
+        mkdir -p "$loop_dir"
+        if [ ! -f "$pf" ]; then date -u +%Y-%m-%dT%H:%M:%SZ >"$pf.tmp" && mv "$pf.tmp" "$pf"; fi
+        echo "paused since $(head -1 "$pf")" ;;
+      resume) rm -f "$pf"; echo "resumed" ;;
+      paused)
+        if [ -f "$pf" ]; then echo "paused since $(head -1 "$pf")"; exit 0; fi
+        echo "not paused"; exit 1 ;;
+    esac
+    # re-stamp the heartbeat's paused fields, if there is one (no other change)
+    if [ -f "$loop_dir/${2%%/*}__${2#*/}.json" ]; then "$0" status "$2" touch >/dev/null || true; fi
+    exit 0 ;;
+esac
 
 # ---- status (heartbeat file) -----------------------------------------------------------------------------
 if [ "${1:-}" = status ]; then
   shift
   repo=${1:-}
-  case "$repo" in ?*/?*) ;; *) usage ;; esac
+  [[ $repo =~ $REPO_RE ]] || usage
   shift
   command -v jq >/dev/null || { echo "review-queue: jq not found" >&2; exit 1; }
-  dir=${REVIEW_LOOP_RUN:-$HOME/.agents/run/review-loop}
+  dir=$loop_dir
   owner=${repo%%/*} name=${repo#*/}
   f="$dir/${owner}__${name//\//_}.json"
   now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  pf="$dir/${owner}__${name}.pause" paused=false psince=""
+  if [ -f "$pf" ]; then paused=true; psince=$(head -1 "$pf" | tr -d '\r'); fi
 
   # the jq program and its args for the one subcommand
   args=() prog=""
   case "${1:-}" in
     start)
       [ $# -eq 2 ] || usage
-      q=$(grep -m1 '^queue: ' "$2" 2>/dev/null || true)
-      [ -n "$q" ] || echo "review-queue: no 'queue:' line in $2, counts 0" >&2
+      q=""
+      if [ "$2" != - ]; then
+        q=$(grep -m1 '^queue: ' "$2" 2>/dev/null || true)
+        [ -n "$q" ] || echo "review-queue: no 'queue:' line in $2, counts 0" >&2
+      fi
+      session=${REVIEW_LOOP_SESSION-${HC_TERMINAL_ID:-}}
+      case "$session" in *[!A-Za-z0-9_./-]*) echo "review-queue: session id '$session' not used" >&2; session="" ;; esac
       cnt() { local v; v=$(printf '%s' "$q" | sed -n "s/.* $1 \([0-9][0-9]*\).*/\1/p"); echo "${v:-0}"; }
       args=(--argjson new "$(cnt new)" --argjson delta "$(cnt delta)" --argjson ready "$(cnt ready)"
-            --argjson skip "$(cnt skip)" --argjson later "$(cnt later)" --argjson held "$(cnt held)")
+            --argjson skip "$(cnt skip)" --argjson later "$(cnt later)" --argjson held "$(cnt held)" --argjson busy "$(cnt busy)"
+            --arg session "$session")
       prog='.sweep_started = $now | .sweep_ended = null | .running = null
-            | .queue = {new: $new, delta: $delta, ready: $ready, skip: $skip, later: $later, held: $held}' ;;
+            | .queue = {new: $new, delta: $delta, ready: $ready, skip: $skip, later: $later, held: $held, busy: $busy}
+            | if $session == "" then del(.session) else .session = $session end' ;;
     pr)
       n=${2:-}; case "$n" in ''|*[!0-9]*) usage ;; esac
       case "${3:-}" in
@@ -110,6 +162,18 @@ if [ "${1:-}" = status ]; then
     end)
       [ $# -eq 1 ] || usage
       prog='.running = null | .sweep_ended = $now' ;;
+    touch)   # internal (pause / resume): only the paused fields change
+      [ $# -eq 1 ] || usage
+      prog='.' ;;
+    dismiss)
+      [ $# -eq 2 ] || usage
+      n=$2; case "$n" in ''|*[!0-9]*) usage ;; esac
+      if ! { [ -f "$f" ] && jq -e --arg pr "$n" '(.results[$pr]? | type) == "object"' "$f" >/dev/null 2>&1; }; then
+        echo "review-queue: no result for #$n in $f" >&2; exit 2
+      fi
+      args=(--arg pr "$n")
+      prog='.results[$pr] |= (.needs_you = false
+              | .reason = ((.reason // "") | if endswith("dismissed") then . elif . == "" then "dismissed" else . + " · dismissed" end))' ;;
     *) usage ;;
   esac
 
@@ -121,10 +185,12 @@ if [ "${1:-}" = status ]; then
   fi
   tmp="$f.tmp"
   # base shape, the subcommand, then drop results older than 7 days (or with an unreadable time)
-  if printf '%s' "$prev" | jq --arg now "$now" --arg repo "$repo" ${args[@]+"${args[@]}"} '
+  if printf '%s' "$prev" | jq --arg now "$now" --arg repo "$repo" --argjson paused "$paused" --arg psince "$psince" \
+      ${args[@]+"${args[@]}"} '
       {repo: $repo, sweep_started: null, sweep_ended: null, running: null, queue: null} + . + {repo: $repo}
       | .results = (if (.results | type) == "object" then .results else {} end)
       | '"$prog"'
+      | .paused = $paused | .paused_since = (if $paused and $psince != "" then $psince else null end)
       | ($now | fromdateiso8601) as $t
       | .results |= with_entries(select(((.value.at? // "") | (try fromdateiso8601 catch 0)) >= $t - 7*86400))
       ' >"$tmp"; then
@@ -261,13 +327,28 @@ rows=$(printf '%s' "$json" | jq -r '.[] | [.number, .headRefName, .headRefOid, .
       }
     }')
 
-cn=0 cd=0 cr=0 cs=0 cl=0 ch=0
+# the `pr: #<N>` of a findings file's summary head line, or nothing
+pr_of() { awk '/^<!-- summary -->/{s=1;next} /^<!-- \/summary -->/{exit} s && $1=="head:" && $3=="pr:" { print $4; exit }' "$1"; }
+LOCK_MAX=10800   # 3 hours: an older triage lock is stale
+nowe=$(date -u +%s)
+
+cn=0 cd=0 cr=0 cs=0 cl=0 ch=0 cb=0
 while IFS=$'\t' read -r num head oid base title; do
   [ -n "$num" ] || continue
   slug=$(printf '%s' "$head" | tr 'A-Z' 'a-z' | grep -oE '[a-z]+-[0-9]+(-[0-9]+)?' | head -1 || true)
   [ -n "$slug" ] || slug="$rname-pr-$num"
-  f="$scratch/$slug/review/findings.md"
-  state=new old="" st=""
+  rdir="$scratch/$slug/review" d="$scratch/$slug/review/pr-$num"
+  f="$d/findings.md"
+  # legacy layout (before v4.15.2): review/findings.md of this PR → review/pr-<N>/, with its findings-*.md
+  if [ ! -f "$f" ] && [ -f "$rdir/findings.md" ] && [ "$(pr_of "$rdir/findings.md")" = "#$num" ]; then
+    mkdir -p "$d"
+    mv "$rdir/findings.md" "$f"
+    for g in "$rdir"/findings-*.md; do
+      if [ -f "$g" ] && [ "$(pr_of "$g")" = "#$num" ]; then mv "$g" "$d/"; fi
+    done
+    echo "review-queue: moved legacy review/findings.md of #$num into $slug/review/pr-$num/" >&2
+  fi
+  state=new old="" st="" note=""
   if [ -f "$f" ]; then
     old=$(awk -v n="$num" '/^<!-- summary -->/{s=1;next} /^<!-- \/summary -->/{exit}
       s && $1=="head:" && $3=="pr:" && $4=="#" n && $2~/^[0-9a-f]+$/ { print $2; exit }' "$f")
@@ -280,7 +361,12 @@ while IFS=$'\t' read -r num head oid base title; do
       else state=skip; fi
     fi
   fi
+  if [ -f "$d/.triage.lock" ]; then
+    lt=$(head -1 "$d/.triage.lock" | jq -Rr 'try fromdateiso8601 catch empty' 2>/dev/null || true)
+    if [ -n "$lt" ] && [ $((nowe - lt)) -lt "$LOCK_MAX" ]; then state=busy; else note=" · stale lock"; fi
+  fi
   case "$state" in
+    busy) cb=$((cb + 1)) ;;
     new|delta*)
       if [ $((cn + cd)) -ge "$max" ]; then state=later; cl=$((cl + 1))
       elif [ "$state" = new ]; then cn=$((cn + 1)); else cd=$((cd + 1)); fi ;;
@@ -288,6 +374,6 @@ while IFS=$'\t' read -r num head oid base title; do
     held) ch=$((ch + 1)) ;;
     skip) cs=$((cs + 1)) ;;
   esac
-  echo "$state #$num slug=$slug head=$oid base=$base $title"
+  echo "$state #$num slug=$slug head=$oid base=$base $title$note"
 done <<<"$rows"
-echo "queue: new $cn delta $cd ready $cr skip $cs later $cl held $ch"
+echo "queue: new $cn delta $cd ready $cr skip $cs later $cl held $ch busy $cb"

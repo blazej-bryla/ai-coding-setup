@@ -12,6 +12,8 @@
 # Output, one line: `ready: <side> <url> (<mode>)` (exit 0) | `queued: <pos> behind <holder>` (exit 3) |
 # `failed: <side> — last 30 lines of <log>` + those lines (exit 1) | `down: <side>` | `not running: <side>`.
 # Logs: ~/.agents/scratch/<slug>/servers/<side>.log; pidfiles: <worktree>/.shots/.<side>.pgid ("<pgid> <mode>").
+# Split layout (plans/two-repo.md §8): state stays in the task dir $WT_ROOT/<slug>/.shots; `wts` starts from the
+# side's worktree $WT_ROOT/<slug>/<side> and loads that side's profile.
 A=$(cd "$(dirname "$0")/.." && pwd)
 WF_USE_DEFAULT_PROFILE=1   # like shell/worktrees.zsh: outside a profiled repo, $WF_DEFAULT_PROFILE
 . "$A/hooks/lib/config.sh"
@@ -74,7 +76,7 @@ up() {  # <side> <mode> <timeout>
   fi
   log=$(logf "$side"); mkdir -p "$(dirname "$log")" "$WT/.shots"
   local args=("$SLUG" "$side"); [ "$side" = fe ] && args+=("--$mode" --port "$R")
-  ( cd "$WT" && exec perl -e 'setpgrp(0,0); exec @ARGV' zsh -c "source '$A/shell/worktrees.zsh' && WTSRV=1 wts \"\$@\"" wts "${args[@]}" \
+  ( cd "$(wt_side_wt "$SLUG" "$side")" && exec perl -e 'setpgrp(0,0); exec @ARGV' zsh -c "source '$A/shell/worktrees.zsh' && WTSRV=1 wts \"\$@\"" wts "${args[@]}" \
       </dev/null >"$log" 2>&1 ) &
   pg=$!
   echo "$pg $mode" > "$(pidf "$side")"
@@ -95,6 +97,7 @@ case "$cmd" in
     [ $# -ge 2 ] || usage
     SLUG=$(slugof "$1"); side=$2; shift 2
     WT="$WT_ROOT/$SLUG"; [ -d "$WT" ] || { echo "wtsrv: no worktree $WT" >&2; exit 2; }
+    case "$side" in fe|be) [ -d "$(wt_side_wt "$SLUG" "$side")" ] || { echo "wtsrv: no $side worktree $(wt_side_wt "$SLUG" "$side")" >&2; exit 2; } ;; esac
     mode="" timeout=1800
     while [ $# -gt 0 ]; do
       case "$1" in

@@ -19,8 +19,27 @@ ask() {
   jq -nc --arg r "$1" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: $r}}'
   exit 0
 }
-# server/process/watch patterns: lib/config.sh (WT_SERVER_CMD_RE, WT_SERVER_PROC_RE, WT_SERVER_PROC_NAMES, WT_WATCH_CMD_RE)
+# server/process/watch patterns: lib/config.sh (WT_SERVER_CMD_RE, WT_SERVER_PROC_RE, WT_SERVER_PROC_NAMES, WT_WATCH_CMD_RE,
+# WT_WATCH_OK_RE). Split layout: the other side's patterns are ORed in (a session may build the other side's
+# ticket in that side's worktree); a pair without a profile → this repo's patterns only.
 . "$(dirname "$0")/lib/config.sh"
+if [ "$WT_LAYOUT" = split ] && me=$(wt_repo_side); then
+  [ "$me" = fe ] && o=be || o=fe
+  pair=$( wt_side_cfg "$o" 2>/dev/null || exit 1
+          for k in WT_SERVER_CMD_RE WT_SERVER_PROC_RE WT_SERVER_PROC_NAMES WT_WATCH_CMD_RE WT_WATCH_OK_RE WT_TEST_CMD; do
+            eval "P_$k=\$$k"; done
+          declare -p P_WT_SERVER_CMD_RE P_WT_SERVER_PROC_RE P_WT_SERVER_PROC_NAMES P_WT_WATCH_CMD_RE P_WT_WATCH_OK_RE P_WT_TEST_CMD ) </dev/null || pair=""
+  if [ -n "$pair" ]; then
+    eval "$pair"
+    orre() { if [ -n "$1" ] && [ -n "$2" ] && [ "$1" != "$2" ]; then printf '%s|%s' "$1" "$2"; else printf '%s' "${1:-$2}"; fi; }
+    WT_SERVER_CMD_RE=$(orre "$WT_SERVER_CMD_RE" "$P_WT_SERVER_CMD_RE")
+    WT_SERVER_PROC_RE=$(orre "$WT_SERVER_PROC_RE" "$P_WT_SERVER_PROC_RE")
+    WT_SERVER_PROC_NAMES=$(orre "$WT_SERVER_PROC_NAMES" "$P_WT_SERVER_PROC_NAMES")
+    WT_WATCH_CMD_RE=$(orre "$WT_WATCH_CMD_RE" "$P_WT_WATCH_CMD_RE")
+    WT_WATCH_OK_RE=$(orre "$WT_WATCH_OK_RE" "$P_WT_WATCH_OK_RE")
+    [ -n "$P_WT_TEST_CMD" ] && [ "$P_WT_TEST_CMD" != "$WT_TEST_CMD" ] && WT_TEST_CMD="$WT_TEST_CMD (the $o side: $P_WT_TEST_CMD)"
+  fi
+fi
 SERVER='Start dev servers with ~/.agents/bin/wtsrv up <slug> fe|be (never the dev command directly)'
 KILL='Stop dev servers with ~/.agents/bin/wtsrv down <slug> [fe|be]; never kill server processes'
 WATCH="Run tests without watch mode: $WT_TEST_CMD"
@@ -31,12 +50,15 @@ cmd=$(printf '%s' "$input" | jq -r '.tool_input.command // empty' 2>/dev/null) |
 hook_cwd=$(printf '%s' "$input" | jq -r '.cwd // empty' 2>/dev/null) || hook_cwd=""
 [ -n "$hook_cwd" ] || hook_cwd=$PWD
 
-# blank heredoc bodies and quoted strings, then one segment per line
-segs=$(printf '%s\n' "$cmd" | perl -0777 -pe '
+# blank heredoc bodies and quoted strings, then one segment per line; $raw keeps the leading VAR=val / env / …
+# (WT_WATCH_OK_RE sees them: `CI=true yarn test`), $segs strips them — the same substitutions as before, in two runs
+raw=$(printf '%s\n' "$cmd" | perl -0777 -pe '
   s/<<-?\s*([\x27"]?)(\w+)\1[^\n]*\n.*?\n[ \t]*\2[ \t]*(?=\n|$)/<<H/gs;
   s/\x27[^\x27]*\x27/Q/g; s/"(?:[^"\\]|\\.)*"/Q/g;
   s/&&|\|\||;|\||\n|\$\(|`|\(|\)/\n/g;
   s/^[ \t]*//mg;
+') || logerr "perl split failed"
+segs=$(printf '%s\n' "$raw" | perl -0777 -pe '
   s/^(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*|env|time|sudo|command|exec|nohup|rtk|xargs(?:\s+-\S+)*)\s+)+//mg;
 ') || logerr "perl split failed"
 flat=$(printf '%s' "$segs" | tr '\n' ' ')
@@ -101,6 +123,14 @@ check_push() { # $1 = segment, $2 = dir it runs in
   return 0
 }
 
+watch_ok() {  # <segment> — a raw segment ending in it matches WT_WATCH_OK_RE
+  local r
+  [ -n "$WT_WATCH_OK_RE" ] || return 1
+  while IFS= read -r r; do
+    case "$r" in *"$1") printf %s "$r" | grep -qE -e "$WT_WATCH_OK_RE" && return 0 ;; esac
+  done <<<"$raw"
+  return 1
+}
 ps_is_server() { local c; c=$(ps -o command= -p "$1" 2>/dev/null) || return 1; printf %s "$c" | grep -qE "$WT_SERVER_PROC_RE"; }
 
 seg_dir=$hook_cwd ASK_REASON=""
@@ -133,7 +163,7 @@ while IFS= read -r s; do
   if { [ -n "$WT_WATCH_CMD_RE" ] && printf %s "$s" | grep -qE "$WT_WATCH_CMD_RE"; } \
      || { printf %s "$s" | grep -qE '^(npx[[:space:]]+)?vitest\b' && ! printf %s "$s" | grep -qE '^(npx[[:space:]]+)?vitest[[:space:]]+(.*[[:space:]])?(run|--run)\b'; } \
      || printf %s "$s" | grep -qE '^(npx[[:space:]]+)?jest\b.*--watch'; then
-    deny "$WATCH"
+    watch_ok "$s" || deny "$WATCH"
   fi
 done <<<"$segs"
 [ -z "$ASK_REASON" ] || ask "$ASK_REASON"

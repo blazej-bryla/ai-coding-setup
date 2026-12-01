@@ -6,6 +6,9 @@
 #   wtconf -v NAME         the bare value of one setting
 #   wtconf --ports [DIR]   this worktree's FE_PORT / BE_PORT (same formula as the WorktreeCreate hook),
 #                          REMOTE_FE_PORT, and FE_URL from .shots/.fe-url when `wts` runs a FE there
+#                          (split layout: DIR = a side worktree $WT_ROOT/<slug>/<side>; state in the task dir)
+#   wtconf --side <slug|branch> <fe|be>   the side resolver (plans/two-repo.md §4): SIDE LAYOUT REPO TASK_DIR
+#                          WORKTREE APP_DIR PORT URL TEST_CMD DEV_CMD SETUP_CMD NODE, from that side's profile
 #
 # Skills call it instead of relying on the session's environment.
 set -euo pipefail
@@ -14,11 +17,32 @@ set -euo pipefail
 all() { sed -n 's/^: "\${\([A-Z_][A-Z0-9_]*\):=.*/\1/p' "$(cd "$(dirname "$0")/.." && pwd)/hooks/lib/config.sh"; }
 ok() { case "$1" in *[!A-Z0-9_]*|'') echo "wtconf: bad name '$1'" >&2; exit 2 ;; esac; }
 
+slugof() { local k; k=$(printf %s "$1" | grep -oiE '[a-z]+-[0-9]+(-[0-9]+)?' | head -1 | tr A-Z a-z); [ -n "$k" ] && printf %s "$k" || printf %s "${1#*/}"; }
+
 if [ "${1:-}" = --ports ]; then
   d=${2:-$(git rev-parse --show-toplevel)}
-  off=$(( $(printf %s "$(basename "$d")" | cksum | cut -d' ' -f1) % 40 ))
+  t=$d   # the task dir: the worktree (mono), its parent for a split side worktree $WT_ROOT/<slug>/<side>
+  [ "$WT_LAYOUT" = split ] && case "$(basename "$d")" in fe|be)
+    [ "$(cd "$(dirname "$(dirname "$d")")" && pwd -P)" = "$(cd "$WT_ROOT" 2>/dev/null && pwd -P)" ] && t=$(dirname "$d") ;; esac
+  off=$(( $(printf %s "$(basename "$t")" | cksum | cut -d' ' -f1) % 40 ))
   echo "FE_PORT=$((WT_FE_PORT_BASE + off))"; echo "BE_PORT=$((WT_BE_PORT_BASE + off))"; echo "REMOTE_FE_PORT=$WT_REMOTE_FE_PORT"
-  [ -s "$d/.shots/.fe-url" ] && echo "FE_URL=$(cat "$d/.shots/.fe-url")"
+  [ -s "$t/.shots/.fe-url" ] && echo "FE_URL=$(cat "$t/.shots/.fe-url")"
+  exit 0
+fi
+if [ "${1:-}" = --side ]; then
+  [ $# -eq 3 ] && case "$3" in fe|be) true ;; *) false ;; esac || { echo "usage: wtconf --side <slug|branch> <fe|be>" >&2; exit 2; }
+  slug=$(slugof "$2") side=$3
+  wt_side_cfg "$side" || exit 1
+  wt=$(wt_side_wt "$slug" "$side")
+  if [ "$side" = fe ]; then app=$WT_FE_DIR test=$WT_FE_TEST_CMD dev=$WT_FE_DEV_CMD repo=$FE_REPO
+  else app=$WT_BE_DIR test=$WT_BE_TEST_CMD dev=$WT_BE_DEV_CMD repo=$BE_REPO; fi
+  case "$app" in .|'') appdir=$wt ;; *) appdir=$wt/$app ;; esac
+  node=yes; wt_side_is_node "$side" || node=no
+  url=""; [ -s "$WT_ROOT/$slug/.shots/.$side-url" ] && url=$(cat "$WT_ROOT/$slug/.shots/.$side-url")
+  sub() { if [ "$WT_LAYOUT" = split ]; then printf '%s' "${1//\$PWD/$wt}"; else printf '%s' "$1"; fi; }   # runnable as printed
+  printf 'SIDE=%s\nLAYOUT=%s\nREPO=%s\nTASK_DIR=%s\nWORKTREE=%s\nAPP_DIR=%s\nPORT=%s\nURL=%s\nTEST_CMD=%s\nDEV_CMD=%s\nSETUP_CMD=%s\nNODE=%s\n' \
+    "$side" "$WT_LAYOUT" "$repo" "$WT_ROOT/$slug" "$wt" "$appdir" "$(wt_port "$slug" "$side")" "$url" \
+    "$(sub "$test")" "$(sub "$dev")" "$(sub "$WT_SETUP_CMD")" "$node"
   exit 0
 fi
 if [ "${1:-}" = -v ]; then ok "${2:-}"; printf '%s\n' "${!2-}"; exit 0; fi

@@ -12,7 +12,9 @@
 #   success → one line:  ok: <cmd> (<n>s)
 #   failure → FAIL (exit <code>): <cmd> (<n>s), then the last 40 lines of stdout+stderr
 #
-# Leading NAME=value words are passed as environment (CI=1 npm test -w web).
+# Leading NAME=value words are passed as environment (CI=1 npm test -w web). A leading `~/` in the tool is the
+# home dir (no shell expands it here). Python tools (pytest flake8 black ruff mypy) also run from a venv path:
+# <dir>/.venv/bin/<tool> (a side that uses its main checkout's venv).
 # Guard: it runs only package/test/lint/build tools (first word: npm pnpm yarn bun npx node tsc turbo
 # nx vitest jest eslint biome make) and refuses the commands settings deny bare (`npm test`,
 # `npx vitest` — watch mode). Never git, gh or anything that writes outside the repo: an allow rule on
@@ -39,8 +41,10 @@ envs=()
 while [ $# -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do envs+=("$1"); shift; done
 [ $# -gt 0 ] || { echo "quiet: no command" >&2; exit 2; }
 
+case "$1" in "~/"*) set -- "$HOME/${1#\~/}" "${@:2}" ;; esac
 case "$1" in
-  npm|pnpm|yarn|bun|npx|node|tsc|turbo|nx|vitest|jest|eslint|biome|make) ;;
+  npm|pnpm|yarn|bun|npx|node|tsc|turbo|nx|vitest|jest|eslint|biome|make|pytest|flake8|black|ruff|mypy) ;;
+  */.venv/bin/pytest|*/.venv/bin/flake8|*/.venv/bin/black|*/.venv/bin/ruff|*/.venv/bin/mypy) ;;
   *) echo "quiet: '$1' is not a test/lint/typecheck/build tool — run it directly" >&2; exit 2 ;;
 esac
 case "$*" in

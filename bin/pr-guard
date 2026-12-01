@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# pr-guard — last check before /pr publishes a body or attaches an image. Read-only on the repo.
+#
+#   pr-guard body FILE       strips AI traces from FILE in place, for every project: claude.ai links (code/session,
+#                            chat, share, artifact), "Generated with Claude Code", Co-Authored-By lines naming an AI,
+#                            Claude-Session lines. With the repo's pr.body `style=plain` (wfprofile) it also strips
+#                            checkbox lines (`- [ ]` / `- [x]`). One `stripped: <kind> line <n>` per removal; the
+#                            user's own email (git config) in the body → `personal-data: … line <n>`, exit 4
+#                            (fix the body; nothing is stripped for it). Nothing removed → FILE is untouched.
+#   pr-guard shots PNG…      which images may be attached. Every shot from abcheck comes from the signed-in browser
+#                            state (ablogin), so an image is attached only when its record `<png>.rec` says
+#                            `checked: clean` — written after the image was opened and checked for the strings
+#                            on the `check for:` line, real names and account details. Record lines:
+#                              session: ablogin|signed-out|fake   (missing → ablogin)
+#                              checked: clean | personal-data <what>
+#                            Prints `check for: …`, then `attach <png>` or `blocked <png>: <why>` per image.
+set -u
+
+me_email=$(git config user.email 2>/dev/null || true)
+me_name=$(git config user.name 2>/dev/null || true)
+
+case "${1:-}" in
+body)
+  f=${2:-}; [ -f "$f" ] || { echo "usage: pr-guard body FILE" >&2; exit 2; }
+  style=$("$(dirname "$0")/wfprofile" pr.body 2>/dev/null | sed -n 's/^style=//p' | head -1)
+  out=$(mktemp) || exit 2
+  OUT=$out STYLE=$style ME_EMAIL=$me_email perl -ne '
+    BEGIN { $plain = ($ENV{STYLE} // "") eq "plain"; $rc = 0; $n = 0 }
+    my $l = $_; my $drop = "";
+    if    ($l =~ /^\s*Claude-Session:/i)                                         { $drop = "session trailer" }
+    elsif ($l =~ /Generated with \[?Claude/i)                                     { $drop = "generated-with" }
+    elsif ($l =~ /^\s*Co-Authored-By:.*(claude|anthropic|openai|copilot|gpt|\bai\b)/i) { $drop = "AI co-author" }
+    elsif ($plain && $l =~ /^\s*[-*] \[[ xX]\] /)                                { $drop = "checkbox" }
+    elsif ($l =~ m{https?://(?:www\.)?claude\.ai/}i) {
+      (my $t = $l) =~ s{<?https?://(?:www\.)?claude\.ai/[^\s)>\]]*>?}{}gi;
+      $t =~ s/\[([^\]]*)\]\(\s*\)/$1/g;                                           # [text]() left by a markdown link
+      if ($t =~ /^[\s[:punct:]]*(?:[\w-]*session:?)?[\s[:punct:]]*$/i) { $drop = "claude.ai link" }
+      else { print STDERR "stripped: claude.ai link line $.\n"; $l = $t; $n++ }
+    }
+    if ($drop) { print STDERR "stripped: $drop line $.\n"; $n++; next }
+    for my $p (grep { length } $ENV{ME_EMAIL}) {
+      if (index(lc $l, lc $p) >= 0) { print STDERR "personal-data: \"$p\" line $.\n"; $rc = 4 }
+    }
+    print $l;
+    END { open(my $c, ">", "$ENV{OUT}.n") or die; print $c "$n $rc\n" }
+  ' "$f" > "$out"
+  read -r n rc < "$out.n" 2>/dev/null || { n=0; rc=2; }
+  if [ "$n" -gt 0 ]; then perl -0pe 's/\n{3,}/\n\n/g; s/\s+\z/\n/' "$out" > "$f"; fi   # touch FILE only when lines went
+  rm -f "$out" "$out.n"
+  [ "$n" -gt 0 ] || echo "clean: no AI traces${style:+ (style=$style)}" >&2
+  exit "$rc" ;;
+shots)
+  shift; [ $# -gt 0 ] || { echo "usage: pr-guard shots PNG…" >&2; exit 2; }
+  echo "check for: ${me_email:-<no git user.email>}${me_name:+, $me_name}, other real names, account details"
+  for p in "$@"; do
+    rec=$p.rec; [ -f "$p" ] || { echo "blocked $p: no such file"; continue; }
+    [ -f "$rec" ] || { echo "blocked $p: not checked (taken in the signed-in session) — open it, then write $rec"; continue; }
+    session=$(sed -n 's/^session:[[:space:]]*//p' "$rec" | head -1); session=${session:-ablogin}
+    checked=$(sed -n 's/^checked:[[:space:]]*//p' "$rec" | head -1)
+    case "$checked" in
+      clean) echo "attach $p" ;;
+      personal-data*) echo "blocked $p: ${checked} (session: $session)" ;;
+      *) echo "blocked $p: not checked (session: $session) — open it, then write checked: in $rec" ;;
+    esac
+  done ;;
+*) echo "usage: pr-guard body FILE | shots PNG…" >&2; exit 2 ;;
+esac
