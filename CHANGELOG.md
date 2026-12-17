@@ -2,6 +2,69 @@
 
 Newest first.
 
+## v4.19.3 — 2026-12-17
+
+### Fixed
+- The launchd plist template (`launchd/com.agents.review-loop.plist`) says to replace `~/` with absolute paths before installing; launchd doesn't expand `~`.
+
+## v4.19.2 — 2026-12-17
+
+Internal configuration only; nothing changes in the published files.
+
+## v4.19.1 — 2026-12-03
+
+### Fixed
+- Headless review runs can read `~/.agents`. `review-loop-tick` passes `--add-dir ~/.agents` to `claude -p`; before, the run was denied reading `~/.agents/skills/deep-review/SKILL.md` (outside its cwd), did nothing and exited 0. Nothing else widens permissions.
+- A run that did nothing shows as an error. The tick notes the heartbeat's `sweep_started` before the run; a run that exits 0 without a newer sweep start or end writes `ERROR "sweep did not run: <last log line>"` + `end`. A sign-in failure in the run's log makes the reason `sign-in expired: run claude setup-token`.
+- One repo's long review no longer delays the others. The tick does a cheap pass over all repos first (pause, checkout, lock, queue; no AI), then starts each repo's Claude run as a background job in its own process group and exits within seconds. The job releases the repo's lock when it ends, on a timeout or error too. A held lock touches the heartbeat and starts nothing. The plist sets `AbandonProcessGroup`.
+- The panel shows a run at once. The tick writes `status start` and `running: {pr: null, since, note: "starting review"}` before Claude starts, and the lock's info gains the timeout. pr-radar reads the run locks: `● review running · <age>`, then `● reviewing #N (i/n)` once the sweep writes it, never `stalled` or `never checked` while the lock is younger than its timeout. A repo never checked waits (`● waiting for the first check`) until it was added over 15 min ago and no repo's heartbeat was written within 15 min.
+
+### Added
+- Unattended sign-in from the keychain. When `security find-generic-password -s claude-review-loop -w` returns a token (from `claude setup-token`), the tick passes it as `CLAUDE_CODE_OAUTH_TOKEN` to the claude process only; it is never logged or written to a file. Without one, runs go as before and the tick logs once a day how to add it.
+
+## v4.19.0 — 2026-12-03
+
+### Added
+- A review loop runner without an AI session. `bin/review-loop-tick` (launchd, every 5 min; template in `launchd/com.agents.review-loop.plist`, not installed) checks each configured repo in shell: paused → only the heartbeat is touched; no local checkout → one ERROR an hour; a tick lock per repo (stale after 2 h); `review-queue <repo> max:N`. It starts a fresh headless Claude (`claude -p … --permission-prompts none`, so a tool that would ask is denied instead of waited on; 60-min timeout, output in `run/review-loop/<owner>__<repo>.log`) only when there is work: new, delta or later PRs, or ready ones with `auto`. An empty queue writes the heartbeat with `runner: launchd` and starts nothing. A failed or timed-out run → ERROR on the card. `--dry-run` prints what it would do.
+- `review-queue repos list|add|remove|set` keeps the list in `run/review-loop/repos.json` (`{repos: [{repo, auto, max, added}]}`, atomic writes, a malformed file is never overwritten). A newly added repo starts paused, with auto off and max:3. The heartbeat now carries `updated` (every write) and `runner` (from `REVIEW_LOOP_RUNNER`).
+- Herdr's Review loop tab (pr-radar): one card per configured repo with its checkout path (or `no local checkout`), Start / Pause, an auto toggle and Remove (a second click within 3 s). The state line reads `idle · checked 2m ago`, `reviewing #N (i/n)`, `paused` or `stalled` with `launchd job not running?`. Add repo lists `gh api user/repos` (owner, collaborator, organization member; cached 10 min) with a filter box, repos with a local checkout first, then by last push. Repos that only have a heartbeat (a loop run from a session) still show as before.
+- deep-review Loop mode says the loop may run headless from the tick, so nothing in it may wait for input.
+
+### Fixed
+- Triage locks match by repo and PR number. deep-review writes `repo: <owner/repo>` as the lock's second line; `review-queue` (`busy`), pr-radar's Resolve and the shared `loop.js` (agent-board's copy too) ignore a lock that names another repo. Before, the same PR number in two repos disabled Resolve in both. A lock without the line (older ones) still matches by number.
+
+## v4.18.2 — 2026-12-03
+
+### Changed
+- The agent board is a task list instead of four kanban columns. Top to bottom: Needs you (tasks or agents with a blocked agent; shown only when there are some), Tasks (one row per task: issue key, Linear title, a chip per session `● <label> · <age>`, the state line, an FE chip when the task holds the shared port; blocked → working → done → idle, then the latest change), Other agents (agents without a task, one collapsed row). A row click opens the task's most relevant live agent (working > blocked > done > idle, work over kickoff). A task shows in one section only. ⌘] / ⌘[ follow the list's order. Candidates and Needs a decision show in the header only when above 0.
+- The focused task's actions moved from the card footers to the agent bar, right-aligned before Maximize: FE / BE, ■ Stop, PR #N (or PR to make one), Linear, Zed, Close task. URLs open from the bar; the rest run agent-board's own handlers (`agent-board.stop:<slug>` and `agent-board.zed:<slug>` are new, next to `pr` and `close`). agent-board shares the focused task as `board.focused`. The bar's left side reads `<ISSUE KEY> · <label> · <repo>`, or the agent's space and title when it has no task.
+
+### Fixed
+- The rail's Linear badge counts what the Linear panel's header counts: open issues before "ready to test" (`linear.count`, from the panel's `visibleIssues`). It counted every issue the panel knew a title for, completed ones included.
+
+## v4.18.1 — 2026-12-03
+
+### Removed
+- pr-radar's "Back to you" section: PRs I reviewed whose author pushed again. Search B now asks for PR ids only, which the re-review check needs.
+
+### Changed
+- pr-radar opens on a To do list with one action per PR, most urgent first: decide on a held loop result, re-review, review, address my PR (changes requested or open threads), loop error (last 7 days). Each card says why and has one button. Every button runs an action that already existed (Resolve, Dismiss, Review, Address, open the review).
+- Two more tabs: Mine (my PRs with their state in words: approved, changes requested · N threads, awaiting review · age, CI failing, draft, conflicts) and Review loop (a card per repo with Pause / Resume and a 7-day summary; the result rows sit behind Show history). The selected tab is remembered.
+- PR titles drop their conventional-commit prefix: `feat(org-invites): show seats` reads `org-invites: show seats`.
+- One attention count: the To do tab and the rail's Pull requests badge both show the length of the To do list (`pr.counts.attention`). The header's pills are gone.
+
+## v4.18.0 — 2026-12-03
+
+### Changed
+- The board layout's left column becomes drawers behind a rail. A 52 px rail on the far left holds three buttons: Linear, Pull requests and Terminals. A click opens that drawer, closes it when it is the open one, or switches to it. The drawers share one 340 px stack, hidden at start, so the board and the agent terminal get the full width.
+- The agent terminal gets more height: the board and the terminal now split 4 : 9 (was 15 : 2).
+- The board's review loop is one line. Each repo gets a chip with a state dot, the short repo name and the age of the last signal. When results are waiting, the chip turns yellow and reads `<repo> · needs you N`. A click shows the loop's session; without a live session the chip says `no session`. Pause / Resume are only in the Pull requests drawer now.
+
+### Added
+- Keys on the board layout: ⌘⌥1 Linear, ⌘⌥2 Pull requests, ⌘⌥3 Terminals (`rail.linear`, `rail.pr`, `rail.terms`). They work like the rail's buttons.
+- Rail badges: the number of Linear issues, and on Pull requests the PRs and loop results that wait on me.
+- pr-radar shares `pr.counts` (`reReview`, `needsReview`, `backToYou`, `loopNeedsYou`, `attention`) after each refresh, for the rail's badge.
+
 ## v4.17.6 — 2026-12-01
 
 ### Fixed

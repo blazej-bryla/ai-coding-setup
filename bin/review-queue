@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # review-queue — the PRs where my review is requested, with each one's review state; and the verdict rules
-# for an automatic review; and the loop's heartbeat file. No GitHub writes; the only file writes are `status` and
+# for an automatic review; and the loop's heartbeat file. No GitHub writes; the only file writes are `status`, `repos` and
 # `pause` / `resume`.
 #
 #   review-queue <owner/repo> [max:N]          default N=2
@@ -62,6 +62,19 @@
 #     The pause file holds one ISO UTC time (written via .tmp + mv). A paused sweep (deep-review Loop mode) only
 #     writes `status start -` and `status end`. pause / resume re-stamp an existing heartbeat file's paused fields.
 #     The repo must be owner/name, each part [A-Za-z0-9_.-] not starting with `-` or `.`; else exit 2.
+#
+#   v4.19.0 — the repos bin/review-loop-tick (launchd) sweeps: ${REVIEW_LOOP_RUN:-~/.agents/run/review-loop}/repos.json
+#   = {repos: [{repo, auto, max, added}]}, written via .tmp + mv; a malformed file is never overwritten (exit 2).
+#   review-queue repos list                          `<owner/repo>\tauto|noauto\tmax:<N>\t<added>`, one per repo
+#   review-queue repos add <owner/repo> [auto] [max:N]   default noauto, max:3; already listed → unchanged.
+#                                                    A newly added repo starts paused (the pause file above).
+#   review-queue repos remove <owner/repo>           the pause and heartbeat files stay
+#   review-queue repos set <owner/repo> auto|noauto|max:N
+#     N = 1..20. Start / Pause in Herdr = resume / pause.
+#   Heartbeat (v4.19.0): every write sets `updated` (now); `start` sets `runner` from $REVIEW_LOOP_RUNNER
+#   (launchd = bin/review-loop-tick) and drops it when unset.
+#   Triage lock (v4.19.0): line 2 `repo: <owner/repo>`; a lock naming another repo is ignored (same slug and PR
+#   number in two repos); a lock without the line (before v4.19.0) still counts by number.
 set -euo pipefail
 
 REREVIEW_RULE4=drop   # keep | drop — on a re-review, do size, auth and the shared watchlist block APPROVE?
@@ -71,12 +84,83 @@ usage() {
   echo "       review-queue verdict <findings.md> --lines N --draft y|n --checks green|pending|red|none --auth y|n --shared y|n [--rereview y|n]" >&2
   echo "       review-queue status <owner/repo> start <queue-output-file|-> | pr <N> reviewing <i>/<n> | pr <N> done <event> \"<reason>\" <url|-> [fixed <a>/<b>] [needs-you] | end | dismiss <N>" >&2
   echo "       review-queue pause|resume|paused <owner/repo>" >&2
+  echo "       review-queue repos list | add <owner/repo> [auto] [max:N] | remove <owner/repo> | set <owner/repo> auto|noauto|max:N" >&2
   exit 2
 }
 
 # ---- pause / resume / paused -------------------------------------------------------------------------------
 REPO_RE='^[A-Za-z0-9_][A-Za-z0-9_.-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*$'
 loop_dir=${REVIEW_LOOP_RUN:-$HOME/.agents/run/review-loop}
+
+# ---- repos (v4.19.0) ---------------------------------------------------------------------------------------
+if [ "${1:-}" = repos ]; then
+  command -v jq >/dev/null || { echo "review-queue: jq not found" >&2; exit 1; }
+  rf="$loop_dir/repos.json"
+  cur='{"repos":[]}'
+  if [ -f "$rf" ]; then
+    jq -e '(.repos | type) == "array"' "$rf" >/dev/null 2>&1 \
+      || { echo "review-queue: malformed $rf (expected {repos: [...]}), not changed" >&2; exit 2; }
+    cur=$(cat "$rf")
+  fi
+  write() {  # write <jq program> <args…>: cur → program → repos.json via .tmp + mv
+    local p=$1; shift
+    mkdir -p "$loop_dir"
+    if printf '%s' "$cur" | jq "$@" "$p" >"$rf.tmp"; then mv "$rf.tmp" "$rf"
+    else rm -f "$rf.tmp"; echo "review-queue: could not write $rf" >&2; exit 2; fi
+  }
+  sub=${2:-}
+  case "$sub" in
+    list)
+      [ $# -eq 2 ] || usage
+      printf '%s' "$cur" | jq -r '.repos[] | select((.repo | type) == "string")
+        | [.repo, (if .auto == true then "auto" else "noauto" end), "max:\(.max // 3)", (.added // "-")] | @tsv'
+      exit 0 ;;
+    add|remove|set) ;;
+    *) usage ;;
+  esac
+  repo=${3:-}
+  [[ $repo =~ $REPO_RE ]] || usage
+  has=$(printf '%s' "$cur" | jq --arg r "$repo" '[.repos[] | select(.repo == $r)] | length')
+  case "$sub" in
+    add)
+      auto=false max=3
+      for a in "${@:4}"; do
+        case "$a" in
+          auto) auto=true ;;
+          max:*) max=${a#max:} ;;
+          *) usage ;;
+        esac
+      done
+      case "$max" in ''|*[!0-9]*) usage ;; esac
+      [ "$max" -ge 1 ] && [ "$max" -le 20 ] || usage
+      if [ "$has" != 0 ]; then echo "already listed: $repo"; exit 0; fi
+      write '.repos += [{repo: $r, auto: $auto, max: $max, added: $now}]' --arg r "$repo" --argjson auto "$auto" \
+        --argjson max "$max" --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      "$0" pause "$repo" >/dev/null
+      echo "added: $repo (paused, $([ "$auto" = true ] && echo auto || echo noauto), max:$max)" ;;
+    remove)
+      [ $# -eq 3 ] || usage
+      [ "$has" != 0 ] || { echo "review-queue: $repo is not listed" >&2; exit 2; }
+      write '.repos |= map(select(.repo != $r))' --arg r "$repo"
+      echo "removed: $repo" ;;
+    set)
+      [ $# -eq 4 ] || usage
+      [ "$has" != 0 ] || { echo "review-queue: $repo is not listed" >&2; exit 2; }
+      case "$4" in
+        auto|noauto) write '.repos |= map(if .repo == $r then .auto = $v else . end)' --arg r "$repo" \
+                       --argjson v "$([ "$4" = auto ] && echo true || echo false)" ;;
+        max:*)
+          max=${4#max:}
+          case "$max" in ''|*[!0-9]*) usage ;; esac
+          [ "$max" -ge 1 ] && [ "$max" -le 20 ] || usage
+          write '.repos |= map(if .repo == $r then .max = $v else . end)' --arg r "$repo" --argjson v "$max" ;;
+        *) usage ;;
+      esac
+      echo "set: $repo $4" ;;
+  esac
+  exit 0
+fi
+
 case "${1:-}" in
   pause|resume|paused)
     [ $# -eq 2 ] && [[ $2 =~ $REPO_RE ]] || usage
@@ -126,9 +210,13 @@ if [ "${1:-}" = status ]; then
       args=(--argjson new "$(cnt new)" --argjson delta "$(cnt delta)" --argjson ready "$(cnt ready)"
             --argjson skip "$(cnt skip)" --argjson later "$(cnt later)" --argjson held "$(cnt held)" --argjson busy "$(cnt busy)"
             --arg session "$session")
+      runner=${REVIEW_LOOP_RUNNER:-}
+      case "$runner" in *[!a-z]*) echo "review-queue: runner '$runner' not used" >&2; runner="" ;; esac
+      args+=(--arg runner "$runner")
       prog='.sweep_started = $now | .sweep_ended = null | .running = null
             | .queue = {new: $new, delta: $delta, ready: $ready, skip: $skip, later: $later, held: $held, busy: $busy}
-            | if $session == "" then del(.session) else .session = $session end' ;;
+            | if $session == "" then del(.session) else .session = $session end
+            | if $runner == "" then del(.runner) else .runner = $runner end' ;;
     pr)
       n=${2:-}; case "$n" in ''|*[!0-9]*) usage ;; esac
       case "${3:-}" in
@@ -191,6 +279,7 @@ if [ "${1:-}" = status ]; then
       | .results = (if (.results | type) == "object" then .results else {} end)
       | '"$prog"'
       | .paused = $paused | .paused_since = (if $paused and $psince != "" then $psince else null end)
+      | .updated = $now
       | ($now | fromdateiso8601) as $t
       | .results |= with_entries(select(((.value.at? // "") | (try fromdateiso8601 catch 0)) >= $t - 7*86400))
       ' >"$tmp"; then
@@ -361,7 +450,10 @@ while IFS=$'\t' read -r num head oid base title; do
       else state=skip; fi
     fi
   fi
-  if [ -f "$d/.triage.lock" ]; then
+  # v4.19.0: a lock whose `repo:` line names another repo (same slug and number there) is not this PR's
+  lrepo=""
+  [ -f "$d/.triage.lock" ] && lrepo=$(sed -n '2s/^repo:[[:space:]]*//p' "$d/.triage.lock" | tr -d '\r' | tr 'A-Z' 'a-z')
+  if [ -f "$d/.triage.lock" ] && { [ -z "$lrepo" ] || [ "$lrepo" = "$(printf '%s' "$repo" | tr 'A-Z' 'a-z')" ]; }; then
     lt=$(head -1 "$d/.triage.lock" | jq -Rr 'try fromdateiso8601 catch empty' 2>/dev/null || true)
     if [ -n "$lt" ] && [ $((nowe - lt)) -lt "$LOCK_MAX" ]; then state=busy; else note=" · stale lock"; fi
   fi

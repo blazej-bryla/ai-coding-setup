@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- v4.19.0 template, not installed by anything here: bin/review-loop-tick every 300 s. Install: copy to
+     ~/Library/LaunchAgents/ and `launchctl bootstrap gui/$(id -u) <that path>`; stop: `launchctl bootout`.
+     Before installing, replace every `~/` in the values below with your absolute home path: launchd does
+     not expand `~`.
+     PATH = the dirs of gh, node, claude and jq as `command -v` found them when this was written. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.agents.review-loop</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>~/.agents/bin/review-loop-tick</string>
+  </array>
+  <key>StartInterval</key>
+  <integer>300</integer>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:~/.nvm/versions/node/v24.22.0/bin:~/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>~/.agents/run/review-loop/launchd.log</string>
+  <key>StandardErrorPath</key>
+  <string>~/.agents/run/review-loop/launchd.log</string>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <!-- v4.19.1: the tick starts each Claude run in the background and exits; keep those runs when it does. -->
+  <key>AbandonProcessGroup</key>
+  <true/>
+</dict>
+</plist>

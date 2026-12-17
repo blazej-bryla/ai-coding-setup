@@ -1,0 +1,226 @@
+#!/usr/bin/env bash
+# review-loop-tick — one sweep of the review loop without an AI session (v4.19.1). launchd runs it every 5 min
+# (launchd/com.agents.review-loop.plist); a fresh headless Claude starts only when a repo has work.
+#
+#   review-loop-tick [--dry-run]     --dry-run: print what it would do; no lock, no status write, no Claude
+#
+# Pass 1, cheap (no AI), for each repo in ${REVIEW_LOOP_RUN:-~/.agents/run/review-loop}/repos.json, in order:
+#   1 paused (the pause file) → `review-queue status <repo> touch`, next repo
+#   2 no local checkout (wfprofile --repo-path) → `status <repo> pr 0 done ERROR "no local checkout" -`, at most
+#     once an hour (<owner>__<repo>.nocheckout holds the last time), next repo
+#   3 lock: mkdir <owner>__<repo>.lock (info: pid, start time, timeout s); held and younger than 2 h →
+#     `status touch`, no new run; older → taken over (log: stale lock)
+#   4 `review-queue <repo> max:<max>` → <owner>__<repo>.queue. Work = new + delta + later (+ ready with auto: without
+#     auto, ready PRs are reminders the loop does not process). None → `status start <queue>` + `status end`, no AI
+# Pass 2 (v4.19.1), each repo with work: `status start <queue>` + running {pr: null, since, note: "starting review"},
+#   then a background job in its own process group (the tick exits within seconds): in the checkout, at most
+#   REVIEW_LOOP_TIMEOUT s (3600): claude -p "<deep-review loop prompt>" --add-dir ~/.agents --permission-prompts none
+#   (a tool that would ask is denied, never waited on), output appended to <owner>__<repo>.log (last 2000 lines
+#   kept). Exit ≠ 0, timeout, or exit 0 without a newer sweep start/end in the heartbeat ("sweep did not run: <line>")
+#   → `status pr 0 done ERROR "<reason>" -` + `status end`; an auth failure in the run's log → the reason is
+#   "sign-in expired: run claude setup-token". The job releases the lock when it ends (also on timeout / error).
+# Unattended sign-in (v4.19.1): `security find-generic-password -s claude-review-loop -w` → CLAUDE_CODE_OAUTH_TOKEN
+#   for the claude process only (never logged or written). Absent → as before, plus once a day:
+#   no unattended token: run claude setup-token, then security add-generic-password -U -a "$USER" -s claude-review-loop -w '<token>'
+# Every status write carries REVIEW_LOOP_RUNNER=launchd (Herdr: `idle · checked …`, `review running`, `stalled`).
+# Env (tests): REVIEW_LOOP_CLAUDE (claude binary), REVIEW_LOOP_RQ (review-queue), REVIEW_LOOP_WFPROFILE (wfprofile),
+# REVIEW_LOOP_SECURITY (security), REVIEW_LOOP_TIMEOUT (seconds), REVIEW_LOOP_AGENTS (the --add-dir, ~/.agents).
+# Background jobs' own lines go to <run>/launchd.log. One repo's failure never stops the others. Exit 0;
+# repos.json malformed → exit 2.
+set -u
+
+here=$(cd "$(dirname "$0")" && pwd)
+RQ=${REVIEW_LOOP_RQ:-$here/review-queue}
+WFP=${REVIEW_LOOP_WFPROFILE:-$here/wfprofile}
+CLAUDE=${REVIEW_LOOP_CLAUDE:-claude}
+SECURITY=${REVIEW_LOOP_SECURITY:-security}
+TIMEOUT=${REVIEW_LOOP_TIMEOUT:-3600}
+RUN=${REVIEW_LOOP_RUN:-$HOME/.agents/run/review-loop}
+AGENTS=${REVIEW_LOOP_AGENTS:-$HOME/.agents}
+LOCK_MAX=7200          # 2 h: an older tick lock is stale
+NOCHECKOUT_EVERY=3600  # the "no local checkout" error at most once an hour
+LOG_KEEP=2000
+REPO_RE='^[A-Za-z0-9_][A-Za-z0-9_.-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*$'
+# a sign-in failure in a run's log (then the ERROR reason says so)
+AUTH_RE='invalid api key|please run /login|run /login|not logged in|oauth token (has )?expired|token has expired|authentication_error|authentication failed|401 unauthorized|sign in again'
+export REVIEW_LOOP_RUN=$RUN REVIEW_LOOP_RUNNER=launchd
+
+dry=0
+case "${1:-}" in
+  --dry-run) dry=1 ;;
+  "") ;;
+  *) echo "usage: review-loop-tick [--dry-run]" >&2; exit 2 ;;
+esac
+command -v jq >/dev/null || { echo "review-loop-tick: jq not found" >&2; exit 1; }
+case "$TIMEOUT" in ''|*[!0-9]*) echo "review-loop-tick: REVIEW_LOOP_TIMEOUT must be seconds" >&2; exit 2 ;; esac
+
+stamp() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+say() { echo "$(stamp) $*"; }
+st() { "$RQ" status "$@" >/dev/null 2>&1 || say "  status $2 failed: $*"; }
+hb() { jq -r "$2" "$RUN/$1.json" 2>/dev/null; }   # hb <base> <jq filter>: a heartbeat field
+
+rf="$RUN/repos.json"
+[ -f "$rf" ] || { say "no $rf — nothing to do (review-queue repos add <owner/repo>)"; exit 0; }
+rows=$(jq -r '.repos[] | [.repo, (if .auto == true then "auto" else "noauto" end), ((.max // 3) | tostring)] | @tsv' "$rf" 2>/dev/null) \
+  || { echo "review-loop-tick: malformed $rf" >&2; exit 2; }
+
+# work <repo> <dir> <max> <auto> <base>: the headless Claude run, with a timeout; 0 ok, 1 failed, 2 timed out.
+# $tok (not exported) becomes CLAUDE_CODE_OAUTH_TOKEN in the claude process only.
+work() {
+  local repo=$1 dir=$2 max=$3 auto=$4 base=$5 log="$RUN/$5.log" pid wd rc tmark="$RUN/$5.timeout"
+  local prompt="Read ~/.agents/skills/deep-review/SKILL.md (user-invoked: read the file, don't call the Skill tool) and follow it exactly with the arguments: loop https://github.com/$repo max:$max"
+  [ "$auto" = auto ] && prompt="$prompt auto"
+  rm -f "$tmark"
+  echo "==== $(stamp) start $repo max:$max $auto" >>"$log"
+  ( cd "$dir" || exit 1
+    if [ -n "${tok:-}" ]; then export CLAUDE_CODE_OAUTH_TOKEN="$tok"; fi
+    exec "$CLAUDE" -p "$prompt" --add-dir "$AGENTS" --permission-prompts none ) </dev/null >>"$log" 2>&1 &
+  pid=$!
+  ( sleep "$TIMEOUT" && { : >"$tmark"; kill -TERM "$pid" 2>/dev/null; sleep 10; kill -KILL "$pid" 2>/dev/null; } ) &
+  wd=$!
+  wait "$pid"; rc=$?
+  pkill -P "$wd" 2>/dev/null; kill "$wd" 2>/dev/null; wait "$wd" 2>/dev/null
+  echo "==== $(stamp) end $repo exit $rc" >>"$log"
+  tail -n "$LOG_KEEP" "$log" >"$log.tmp" 2>/dev/null && mv "$log.tmp" "$log"
+  if [ -f "$tmark" ]; then rm -f "$tmark"; return 2; fi
+  [ "$rc" = 0 ] && return 0 || return 1
+}
+
+# runlog <base>: the last run's lines (after its `==== … start` marker; the whole log if trimmed away)
+runlog() {
+  awk '/^==== .* start /{b=""; next} /^==== /{next} {b=b $0 "\n"} END{printf "%s", b}' "$RUN/$1.log" 2>/dev/null
+}
+
+# job <repo> <dir> <max> <auto> <base> <sweep_started before the run>: the background half — run, check, release
+job() {
+  local repo=$1 base=$5 rec=$6 lock="$RUN/$5.lock" rc line swept last
+  trap 'rm -rf "$lock"' EXIT
+  trap 'exit 1' TERM INT HUP
+  work "$1" "$2" "$3" "$4" "$5"; rc=$?
+  line=""
+  if [ "$rc" = 2 ]; then
+    line="timed out after $([ "$TIMEOUT" -ge 60 ] && echo "$((TIMEOUT / 60)) min" || echo "${TIMEOUT}s")"
+  else
+    last=$(runlog "$base" | grep -v '^[[:space:]]*$' | tail -1 | tr -d '\r')
+    if [ "$rc" = 1 ]; then
+      line=$(printf '%s' "$last" | cut -c1-200); line=${line:-claude exited with an error}
+    else
+      swept=$(jq -r --arg r "$rec" '((.sweep_started // "") != $r) or (.sweep_ended != null)' "$RUN/$base.json" 2>/dev/null)
+      [ "$swept" = true ] || line="sweep did not run: $(printf '%s' "${last:-no output}" | cut -c1-120)"
+    fi
+  fi
+  if [ -n "$line" ] && runlog "$base" | grep -qiE "$AUTH_RE"; then line="sign-in expired: run claude setup-token"; fi
+  if [ -n "$line" ]; then
+    say "$repo: failed — $line"
+    st "$repo" pr 0 done ERROR "$line" -
+    st "$repo" end
+  else
+    say "$repo: done"
+  fi
+}
+
+# ---- pass 1: pause, checkout, lock, queue — no AI -------------------------------------------------------------
+todo=()   # "<repo>\t<dir>\t<max>\t<auto>\t<base>\t<queue file>" per repo with work, its lock held
+while IFS=$'\t' read -r repo auto max <&3; do
+  [ -n "$repo" ] || continue
+  [[ $repo =~ $REPO_RE ]] || { say "skip '$repo': not owner/name"; continue; }
+  case "$max" in ''|*[!0-9]*) max=3 ;; esac
+  base="${repo%%/*}__${repo#*/}"
+
+  # 1 paused
+  if [ -f "$RUN/$base.pause" ]; then
+    say "$repo: paused"
+    [ "$dry" = 1 ] || st "$repo" touch
+    continue
+  fi
+
+  # 2 checkout
+  dir=$("$WFP" --repo-path "$repo" 2>/dev/null | head -1)
+  if [ -z "$dir" ] || [ ! -d "$dir" ]; then
+    last=$(cat "$RUN/$base.nocheckout" 2>/dev/null || echo 0); case "$last" in ''|*[!0-9]*) last=0 ;; esac
+    now=$(date +%s)
+    if [ $((now - last)) -ge "$NOCHECKOUT_EVERY" ]; then
+      say "$repo: no local checkout — ERROR written"
+      [ "$dry" = 1 ] || { st "$repo" pr 0 done ERROR "no local checkout" -; echo "$now" >"$RUN/$base.nocheckout"; }
+    else
+      say "$repo: no local checkout (reported within the hour)"
+    fi
+    continue
+  fi
+  rm -f "$RUN/$base.nocheckout" 2>/dev/null
+
+  # 3 lock (a run in progress holds it: touch the heartbeat, no new run)
+  lock="$RUN/$base.lock"
+  if [ "$dry" = 0 ]; then
+    mkdir -p "$RUN"
+    if ! mkdir "$lock" 2>/dev/null; then
+      lt=$(sed -n 2p "$lock/info" 2>/dev/null); case "$lt" in ''|*[!0-9]*) lt=0 ;; esac
+      if [ $(( $(date +%s) - lt )) -lt "$LOCK_MAX" ]; then
+        say "$repo: locked by pid $(sed -n 1p "$lock/info" 2>/dev/null) — skipped"
+        st "$repo" touch
+        continue
+      fi
+      say "$repo: stale lock (pid $(sed -n 1p "$lock/info" 2>/dev/null)) — taken over"
+      rm -rf "$lock"; mkdir "$lock" 2>/dev/null || { say "$repo: lock lost to another tick — skipped"; continue; }
+    fi
+    printf '%s\n%s\n%s\n' "$$" "$(date +%s)" "$TIMEOUT" >"$lock/info"
+  fi
+
+  # 4 queue
+  qf="$RUN/$base.queue"
+  [ "$dry" = 1 ] && qf=$(mktemp)
+  if ! "$RQ" "$repo" "max:$max" >"$qf" 2>"$qf.err"; then
+    msg=$(grep -v '^[[:space:]]*$' "$qf.err" | tail -1 | cut -c1-200)
+    say "$repo: review-queue failed: ${msg:-exit ≠ 0}"
+    [ "$dry" = 1 ] || { st "$repo" pr 0 done ERROR "review-queue failed: ${msg:-exit ≠ 0}" -; rm -rf "$lock"; }
+    rm -f "$qf.err"; [ "$dry" = 1 ] && rm -f "$qf"
+    continue
+  fi
+  rm -f "$qf.err"
+  q=$(grep -m1 '^queue: ' "$qf")
+  cnt() { local v; v=$(printf '%s' "$q" | sed -n "s/.* $1 \([0-9][0-9]*\).*/\1/p"); echo "${v:-0}"; }
+  n=$(( $(cnt new) + $(cnt delta) + $(cnt later) ))
+  [ "$auto" = auto ] && n=$(( n + $(cnt ready) ))
+  if [ "$n" = 0 ]; then
+    say "$repo: ${q:-queue: ?} — nothing to do, no Claude"
+    [ "$dry" = 1 ] || { st "$repo" start "$qf"; st "$repo" end; rm -rf "$lock"; }
+    [ "$dry" = 1 ] && rm -f "$qf"
+    continue
+  fi
+  if [ "$dry" = 1 ]; then
+    say "$repo: $q — would run in the background in $dir: $CLAUDE -p \"…deep-review… loop https://github.com/$repo max:$max$([ "$auto" = auto ] && echo ' auto')\" --add-dir $AGENTS --permission-prompts none (timeout ${TIMEOUT}s)"
+    rm -f "$qf"
+    continue
+  fi
+  say "$repo: $q"
+  todo+=("$repo"$'\t'"$dir"$'\t'"$max"$'\t'"$auto"$'\t'"$base"$'\t'"$qf")
+done 3<<<"$rows"
+
+[ "${#todo[@]}" = 0 ] && exit 0
+
+# ---- pass 2: one background Claude run per repo with work ---------------------------------------------------
+tok=$("$SECURITY" find-generic-password -s claude-review-loop -w 2>/dev/null </dev/null) || tok=""
+if [ -z "$tok" ]; then
+  today=$(date +%Y-%m-%d)
+  if [ "$(cat "$RUN/notoken.day" 2>/dev/null)" != "$today" ]; then
+    say "no unattended token: run claude setup-token, then security add-generic-password -U -a \"\$USER\" -s claude-review-loop -w '<token>'"
+    echo "$today" >"$RUN/notoken.day"
+  fi
+fi
+for t in "${todo[@]}"; do
+  IFS=$'\t' read -r repo dir max auto base qf <<<"$t"
+  lock="$RUN/$base.lock"
+  # the running heartbeat first: the panel sees the run from its first second
+  st "$repo" start "$qf"
+  hf="$RUN/$base.json"
+  jq --arg now "$(stamp)" '.running = {pr: null, since: $now, note: "starting review"}' "$hf" >"$hf.tmp" 2>/dev/null \
+    && mv "$hf.tmp" "$hf" || rm -f "$hf.tmp"
+  rec=$(hb "$base" '.sweep_started // ""')
+  say "$repo: Claude in the background in $dir"
+  set -m   # the job gets its own process group (launchd: AbandonProcessGroup)
+  ( job "$repo" "$dir" "$max" "$auto" "$base" "$rec" ) </dev/null >>"$RUN/launchd.log" 2>&1 &
+  jp=$!
+  set +m
+  [ -d "$lock" ] && printf '%s\n%s\n%s\n' "$jp" "$(date +%s)" "$TIMEOUT" >"$lock/info" 2>/dev/null
+done
+exit 0

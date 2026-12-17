@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # tests/review-queue.test.sh — bin/review-queue: status heartbeat file (start, reviewing, done upsert incl. HOLD, done after triage, dismiss, end, .tmp, 7-day prune,
-# malformed, paused fields, session); pause / resume / paused (v4.16.0); queue states (new, delta, ready, held, skip, later, busy, stale lock, malformed → new), review dir per PR + legacy migration, slug fallback, stack ordering, the max cap; verdict rules 1–5, the --rereview rules 1–6 (HOLD, accepted), first-match order. No network:
+# malformed, paused fields, session, updated, runner); repos list/add/remove/set (v4.19.0); pause / resume / paused (v4.16.0); queue states (new, delta, ready, held, skip, later, busy, stale lock, malformed → new), review dir per PR + legacy migration, slug fallback, stack ordering, the max cap; verdict rules 1–5, the --rereview rules 1–6 (HOLD, accepted), first-match order. No network:
 # the PR list comes from REVIEW_QUEUE_JSON, findings files from a temp REVIEW_QUEUE_SCRATCH. Needs jq.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -93,6 +93,14 @@ echo "$out" | grep -qx "busy #71 slug=abc-71 head=$A base=main Locked" && ok "fr
 echo "$out" | grep -qx "new #72 slug=abc-72 head=$B base=main Stale · stale lock" && ok "4-hour-old lock → processed, ' · stale lock'" || ko "stale lock" "$out"
 echo "$out" | grep -qx "later #74 slug=abc-74 head=$D base=main Bad · stale lock" && ok "unreadable lock → stale" || ko "bad lock" "$out"
 echo "$out" | tail -1 | grep -qx "queue: new 2 delta 0 ready 0 skip 0 later 1 held 0 busy 1" && ok "busy not counted towards max:N" || ko "busy count" "$out"
+# v4.19.0: a lock names its repo; the same slug and PR number in another repo is not busy here
+findings abc-75 75 "$A" held; { iso_ago 5; echo "repo: acme/other-app"; } >"$T/scratch/abc-75/review/pr-75/.triage.lock"
+findings abc-76 76 "$A" held; { iso_ago 5; echo "repo: Acme/Widget-App"; } >"$T/scratch/abc-76/review/pr-76/.triage.lock"
+out=$(queue "[$(pr 75 abc-75 "$A" main "Other repo's lock"),$(pr 76 abc-76 "$A" main "Our lock")]" max:2)
+echo "$out" | grep -qx "held #75 slug=abc-75 head=$A base=main Other repo's lock" && ok "lock of another repo, same PR number → not busy, no stale note" || ko "lock other repo" "$out"
+echo "$out" | grep -qx "busy #76 slug=abc-76 head=$A base=main Our lock" && ok "lock naming this repo (any case) → busy" || ko "lock this repo" "$out"
+out=$(REVIEW_QUEUE_SCRATCH="$T/scratch" REVIEW_QUEUE_JSON="[$(pr 75 abc-75 "$A" main "Theirs")]" "$RQ" acme/other-app 2>&1)
+echo "$out" | grep -q "^busy #75 " && ok "the same lock is busy in the repo it names" || ko "lock named repo" "$out"
 
 # stack ordering: 10 on 20 on 30 (base = the other's head), 25 independent → each after its base, then by number
 J="[$(pr 20 abc-20 "$A" abc-30 "Top"),$(pr 30 abc-30 "$B" main "Bottom"),$(pr 25 abc-25 "$C" main "Other"),$(pr 10 abc-10 "$D" abc-20 "Very top")]"
@@ -261,6 +269,11 @@ ST start "$T/q.out" && [ -f "$SF" ] && [ "$(J .repo)" = '"acme/widget-app"' ] \
   && [ "$(J .queue)" = '{"new":1,"delta":2,"ready":3,"skip":4,"later":5,"held":6,"busy":7}' ] \
   && [ "$(J '[.sweep_ended, .running]')" = '[null,null]' ] && J .sweep_started | grep -Eq "$ISO" \
   && ok "status start: repo, queue counts, sweep_started, ended/running null" || ko "status start" "$(cat "$SF" 2>&1)"
+# v4.19.0: updated on every write; runner from REVIEW_LOOP_RUNNER on start, dropped by a start without it
+J .updated | grep -Eq "$ISO" && [ "$(J 'has("runner")')" = false ] && ok "status: updated set; no runner without REVIEW_LOOP_RUNNER" || ko "updated" "$(cat "$SF")"
+REVIEW_LOOP_RUNNER=launchd ST start "$T/q.out" && [ "$(J .runner)" = '"launchd"' ] && ST end && [ "$(J .runner)" = '"launchd"' ] \
+  && ok "status start: runner launchd, kept by end" || ko "runner" "$(cat "$SF")"
+REVIEW_LOOP_RUNNER='x;y' ST start "$T/q.out" 2>/dev/null && [ "$(J 'has("runner")')" = false ] && ok "status start: an unsafe runner is not written" || ko "runner unsafe" "$(cat "$SF")"
 ST pr 12 reviewing 2/3 && [ "$(J '.running | [.pr, .i, .n]')" = '[12,2,3]' ] && J .running.since | grep -Eq "$ISO" \
   && ok "status pr reviewing: running {pr, i, n, since}" || ko "status reviewing" "$(cat "$SF")"
 ST pr 12 done COMMENT "no approve: touches auth" https://example.test/r/1 needs-you \
@@ -338,6 +351,37 @@ REVIEW_LOOP_SESSION=t9a HC_TERMINAL_ID=t8k REVIEW_LOOP_RUN="$RUN" "$RQ" status a
 REVIEW_LOOP_SESSION='t1;rm' REVIEW_LOOP_RUN="$RUN" "$RQ" status acme/widget-app start - 2>/dev/null && [ "$(J 'has("session")')" = false ] \
   && ok "status start: an unsafe session id is not written" || ko "session unsafe" "$(cat "$SF")"
 ST start - && [ "$(J 'has("session")')" = false ] && ok "status start without an id: session dropped" || ko "session drop" "$(cat "$SF")"
+
+# ---- repos (v4.19.0) --------------------------------------------------------------------------------------------
+RR="$T/rrun"
+R() { REVIEW_LOOP_RUN="$RR" "$RQ" repos "$@"; }
+RJ() { jq -c "$1" "$RR/repos.json"; }
+[ -z "$(R list)" ] && ok "repos list: no file → nothing" || ko "repos list empty" "$(R list)"
+R add acme/widget-app >/dev/null && [ "$(RJ '.repos | map([.repo, .auto, .max])')" = '[["acme/widget-app",false,3]]' ] \
+  && RJ '.repos[0].added' | grep -Eq "$ISO" && [ -f "$RR/acme__widget-app.pause" ] \
+  && ok "repos add: noauto, max:3, added time, starts paused" || ko "repos add" "$(cat "$RR/repos.json" 2>&1)"
+R add acme/api auto max:5 >/dev/null && [ "$(RJ '.repos[1] | [.repo, .auto, .max]')" = '["acme/api",true,5]' ] \
+  && ok "repos add auto max:5" || ko "repos add opts" "$(cat "$RR/repos.json")"
+REVIEW_LOOP_RUN="$RR" "$RQ" resume acme/widget-app >/dev/null
+out=$(R add acme/widget-app auto); [ "$out" = "already listed: acme/widget-app" ] && [ "$(RJ '.repos | length')" = 2 ] \
+  && [ "$(RJ '.repos[0].auto')" = false ] && [ ! -f "$RR/acme__widget-app.pause" ] \
+  && ok "repos add again: idempotent (unchanged, not re-paused)" || ko "repos add idempotent" "$out $(cat "$RR/repos.json")"
+R set acme/widget-app auto >/dev/null && R set acme/widget-app max:7 >/dev/null \
+  && [ "$(RJ '.repos[0] | [.auto, .max]')" = '[true,7]' ] && ok "repos set auto, max:7" || ko "repos set" "$(cat "$RR/repos.json")"
+R set acme/widget-app noauto >/dev/null && [ "$(RJ '.repos[0].auto')" = false ] && ok "repos set noauto" || ko "repos noauto" "$(cat "$RR/repos.json")"
+[ "$(R list | cut -f1-3 | tr '\t' ' ')" = "acme/widget-app noauto max:7
+acme/api auto max:5" ] && ok "repos list: repo, auto|noauto, max:N" || ko "repos list" "$(R list)"
+for bad in "set acme/widget-app max:0" "set acme/widget-app max:21" "set acme/widget-app sometimes" "set acme/nope auto" \
+           "add acme/x max:abc" "add acme/x maybe" "remove acme/nope" "add -x/y" "add acme/-y" "add .x/y" "add acme" "frob"; do
+  R $bad >/dev/null 2>&1; [ $? = 2 ] || ko "repos refuse '$bad'" "exit not 2"
+done; ok "repos: bad max, unknown option, unlisted repo, a repo starting with - or ., no owner → exit 2"
+[ ! -f "$RR/-x__y.pause" ] && [ "$(RJ '.repos | length')" = 2 ] && ok "repos: a refused add writes nothing" || ko "refused add wrote" "$(ls "$RR")"
+R remove acme/api >/dev/null && [ "$(RJ '.repos | map(.repo)')" = '["acme/widget-app"]' ] && ok "repos remove" || ko "repos remove" "$(cat "$RR/repos.json")"
+ls -a "$RR" | grep -q tmp && ko "repos atomic" "a .tmp file is left" || ok "repos: written via .tmp + mv, nothing left behind"
+echo '{"repos": "nope"}' >"$RR/repos.json"
+R add acme/z >/dev/null 2>&1; rc=$?; R list >/dev/null 2>&1; rc2=$?
+[ "$rc" = 2 ] && [ "$rc2" = 2 ] && [ "$(cat "$RR/repos.json")" = '{"repos": "nope"}' ] \
+  && ok "repos: malformed file → exit 2, never overwritten" || ko "repos malformed" "$rc $rc2 $(cat "$RR/repos.json")"
 
 rm -rf "$T"
 [ "$FAILS" = 0 ]

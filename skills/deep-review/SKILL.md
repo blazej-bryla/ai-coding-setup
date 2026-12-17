@@ -118,7 +118,7 @@ When all reviewers are done, read the per-dimension files and build `findings.md
 
 ## 4. Triage
 
-**Triage lock** (PR runs): on reaching this step write `<the review dir>/.triage.lock` holding one line, the time (`date -u +%Y-%m-%dT%H:%M:%SZ`, no pid) — `review-queue` lists the PR as `busy` and the loop leaves it alone while the lock is younger than 3 hours. Step 6 removes it, also when the triage is stopped or ends with nothing published.
+**Triage lock** (PR runs): on reaching this step write `<the review dir>/.triage.lock` holding two lines, the time (`date -u +%Y-%m-%dT%H:%M:%SZ`, no pid) and `repo: <owner/repo>` (locks match by repo + PR number) — `review-queue` lists the PR as `busy` and the loop leaves it alone while the lock is younger than 3 hours. Step 6 removes it, also when the triage is stopped or ends with nothing published.
 
 **≤ 5 findings** → walk them one at a time (below). **More** → batch first: show the whole ranked list as a table (`#`, label, blocking, certainty, `file:line`, one-line summary), then ask the user to assign the numbers in bulk — **queue**, **skip**, or **discuss**; only the "discuss" ones get the one-at-a-time walk.
 
@@ -182,7 +182,7 @@ Report **to the user in the terminal** — this is where the process detail belo
 
 ## Loop mode
 
-`loop <repo URL> [max:N] [auto]` runs ONE sweep over the PRs where my review is requested, then ends. Run it from a local checkout whose `origin` matches the URL (compare owner/repo); mismatch → stop with one line. Recurring runs come from the built-in `/loop` (e.g. `/loop 10m /deep-review loop <url>`); never sleep or poll inside this skill. Never AskUserQuestion in loop mode. Profile once per sweep, as in step 1.
+`loop <repo URL> [max:N] [auto]` runs ONE sweep over the PRs where my review is requested, then ends. Run it from a local checkout whose `origin` matches the URL (compare owner/repo); mismatch → stop with one line. Recurring runs come from the built-in `/loop` (e.g. `/loop 10m /deep-review loop <url>`); never sleep or poll inside this skill. Never AskUserQuestion in loop mode. The loop may also be started by `~/.agents/bin/review-loop-tick` as a headless `claude -p` run, so nothing in loop mode may wait for input. Profile once per sweep, as in step 1.
 
 - **Paused** (first, right after the profile): `~/.agents/bin/review-queue paused <owner/repo>` exits 0 (the pause file `~/.agents/run/review-loop/<owner>__<repo>.pause` exists; set from Herdr's agent-board or pr-radar, or `review-queue pause|resume <owner/repo>`) → run `review-queue status <owner/repo> start -` (an empty queue) and `review-queue status <owner/repo> end`, print `paused since <time>` and end the sweep. Nothing else runs: no queue, no review, no GitHub call.
 
